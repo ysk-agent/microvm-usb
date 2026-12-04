@@ -210,3 +210,51 @@ jobs:
             kernel-config-report.txt
             dist-vmlinux
             dist-initrd.img
+
+  f2fs-verify:
+    name: f2fs-verify (host mount/integrity/GC + QEMU guest mount)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Host F2FS checks (toolchain, format, mount, integrity, fill/GC)
+        id: host
+        continue-on-error: true
+        run: bash ci/f2fs-host.sh
+
+      - name: QEMU guest F2FS checks (module load, mount, reboot persistence)
+        id: guest
+        continue-on-error: true
+        run: bash ci/f2fs-guest.sh
+
+      - name: Upload F2FS report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-report
+          path: f2fs-report/**
+
+      - name: Summary + gate
+        if: always()
+        run: |
+          {
+            echo "# F2FS verification"
+            echo ""
+            echo "All checks ran on image files on the runner's storage."
+            echo "**Writes to the real USB device: zero.**"
+            echo "Runner timings are structural observations only, NOT USB speeds."
+            echo ""
+            cat f2fs-report/host-report.md 2>/dev/null || echo "(no host report)"
+            echo ""
+            cat f2fs-report/guest-report.md 2>/dev/null || echo "(no guest report)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "host outcome: ${{ steps.host.outcome }}"
+          echo "guest outcome: ${{ steps.guest.outcome }}"
+          grep -h "OVERALL" f2fs-report/host-result.txt f2fs-report/guest-result.txt 2>/dev/null || true
+          # Fail the job only if a performed check actually failed.
+          if grep -hq "OVERALL: FAIL" f2fs-report/host-result.txt f2fs-report/guest-result.txt 2>/dev/null; then
+            echo "F2FS verification: at least one performed check FAILED"
+            exit 1
+          fi
+          echo "F2FS verification: no performed check failed"

@@ -1,0 +1,66 @@
+#!/bin/sh
+# F2FS guest test init (CI only): verifies the Alpine kernel can load the
+# f2fs module and mount /dev/vda (virtio-blk) as F2FS with the spec mount
+# options, and that a written file persists across a guest reboot.
+# Markers printed to the serial console are the test result.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /persist
+
+echo "F2FS_GUEST_BOOT kernel=$(uname -r)"
+
+# Modules in this initrd come from Alpine's initramfs-virt (same set the
+# production initrd carries). depmod first so busybox modprobe can resolve
+# the f2fs dependency chain.
+depmod -a 2>/dev/null
+for m in virtio_pci virtio_blk f2fs; do
+  if modprobe $m 2>/dev/null; then echo "MODPROBE $m ok"; else echo "MODPROBE $m failed-or-builtin"; fi
+done
+if grep -qw f2fs /proc/filesystems || lsmod | grep -q '^f2fs'; then
+  echo "F2FS_MODULE_LOADED yes"
+else
+  echo "F2FS_MODULE_LOADED unknown (may be autoloaded on mount)"
+fi
+
+# Wait briefly for the virtio-blk device node.
+i=0; while [ ! -b /dev/vda ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
+ls -la /dev/vda 2>/dev/null || echo "NO_VDA_DEVICE"
+
+mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/vda /persist
+rc=$?
+if [ $rc -eq 0 ]; then
+  echo "F2FS_MOUNT_MODE full-options"
+else
+  echo "F2FS_MOUNT full-options FAILED rc=$rc"
+  mount -t f2fs /dev/vda /persist
+  rc=$?
+  if [ $rc -eq 0 ]; then echo "F2FS_MOUNT_MODE plain"; else echo "F2FS_MOUNT_FAILED rc=$rc"; fi
+fi
+grep -w f2fs /proc/mounts && echo "F2FS_IN_PROC_MOUNTS yes"
+
+MARKER=/persist/guest-persist.txt
+if [ -f "$MARKER" ]; then
+  echo "GUEST_FILE_PRESENT yes"
+  cat "$MARKER"
+  sum=$(sha256sum "$MARKER" | awk '{print $1}')
+  echo "GUEST_FILE_SHA256 $sum"
+  if grep -q "microvm-f2fs-guest-persistence-probe" "$MARKER"; then
+    echo "GUEST_PERSIST_OK"
+  else
+    echo "GUEST_PERSIST_CONTENT_MISMATCH"
+  fi
+else
+  echo "microvm-f2fs-guest-persistence-probe" > "$MARKER"
+  echo "guest-kernel=$(uname -r)" >> "$MARKER"
+  sync
+  echo "GUEST_WRITE_DONE sha256=$(sha256sum "$MARKER" | awk '{print $1}')"
+fi
+
+echo "F2FS_GUEST_DONE"
+sync
+poweroff -f
+# If poweroff does not exit QEMU, the host side timeout kills it; the
+# markers above are already on the console by then.
+while true; do sleep 60; done
