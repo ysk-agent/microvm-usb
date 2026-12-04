@@ -613,6 +613,7 @@ case "up":
         func attempt(_ n: Int) {
             if n >= 120 { fputs("guest-agent did not become ready\n", stderr); exit(1) }
             vsockSendAsync(vm, ["type": "hello", "token": token], timeout: 3) { resp in
+                if n % 10 == 0 { fputs("hello attempt \(n): resp=\(String(describing: resp))\n", stderr) }
                 if (resp?["ok"] as? Bool) == true {
                     print("guest-agent ready")
                     startStdinDriver(vm)
@@ -689,6 +690,16 @@ fi
 
 # 出口制御（§8.2 の nft ルールを適用）
 [ -f /persist/nft.rules ] && nft -f /persist/nft.rules || nft -f /etc/nft.conf
+
+# 診断出力: modprobe の失敗はここでは握り潰しているため、状態はコンソールで
+# 目視できるようにしておく（切り分けは lsmod / dmesg / mounts を先に見る）
+echo "=== microvm init diagnostics ==="
+lsmod | grep -E 'virtio|f2fs|vsock|nf_tables' || lsmod
+dmesg | grep -i -E 'vsock|virtio|f2fs' | tail -15
+cat /proc/mounts | grep -E 'f2fs|virtiofs'
+ip addr show eth0 2>/dev/null | grep -E 'inet |mtu'
+nft list ruleset 2>/dev/null | head -8
+echo "=== diagnostics end ==="
 
 AGENT_TOKEN_FILE=/persist/agent.token /usr/local/bin/guest-agent &
 

@@ -151,6 +151,7 @@ case "up":
         func attempt(_ n: Int) {
             if n >= 120 { fputs("guest-agent did not become ready\n", stderr); exit(1) }
             vsockSendAsync(vm, ["type": "hello", "token": token], timeout: 3) { resp in
+                if n % 10 == 0 { fputs("hello attempt \(n): resp=\(String(describing: resp))\n", stderr) }
                 if (resp?["ok"] as? Bool) == true {
                     print("guest-agent ready")
                     startStdinDriver(vm)
