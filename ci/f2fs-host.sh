@@ -202,6 +202,15 @@ log "- compression stats after sync: $COMP_STATS_AFTER"
 if command -v f2fs_io >/dev/null 2>&1; then
   log "- f2fs_io get_cblocks comp/data.txt: $(f2fs_io get_cblocks "$MNT/comp/data.txt" 2>&1)"
   log "- f2fs_io get_cblocks compdir/data.txt: $(f2fs_io get_cblocks "$MNT/compdir/data.txt" 2>&1)"
+  # F2FS compressed clusters keep their reserved blocks, so stat/du do
+  # NOT show the saving until the reservation is released with
+  # F2FS_IOC_RELEASE_COMPRESS_BLOCKS (run 47332749461: stats showed
+  # compr_saved_block=98310 while st_blocks still reported full size).
+  for f in "$MNT/comp/data.txt" "$MNT/compdir/data.txt"; do
+    log "- f2fs_io release_cblocks $f: $(f2fs_io release_cblocks "$f" 2>&1)"
+  done
+  sync
+  log "- compression stats after release: $(compr_stats | tr '\n' ' ')"
 fi
 sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
 # manifest over small files + large file (taken before unmount)
