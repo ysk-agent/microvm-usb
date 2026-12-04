@@ -340,7 +340,7 @@ jobs:
           echo "F2FS verification: no performed check failed"
 
   io-structure-verify:
-    name: io-structure-verify (M2: effective IO size F2FS vs ext4 + QEMU vsock)
+    name: "io-structure-verify (M2: effective IO size F2FS vs ext4 + QEMU vsock)"
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
