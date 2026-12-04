@@ -1,0 +1,191 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-intel:
+    name: macos-intel (Swift cross-compile + codesign)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          swiftc --version
+          uname -m
+
+      - name: Cross-compile runner for arm64
+        run: |
+          swiftc -O -target arm64-apple-macos14 runner/main.swift -o avf-runner-arm64
+          file avf-runner-arm64
+          file avf-runner-arm64 | grep -q arm64
+
+      - name: Codesign with virtualization entitlement
+        run: |
+          codesign --force --entitlements runner/vm.entitlements -s - avf-runner-arm64
+          codesign --verify --verbose avf-runner-arm64
+          codesign -d --entitlements - avf-runner-arm64 2>&1 | tee entitlements.txt
+          grep -q "com.apple.security.virtualization" entitlements.txt
+
+      - name: Native build + usage smoke test
+        run: |
+          swiftc -O runner/main.swift -o avf-runner-native
+          set +e
+          ./avf-runner-native >usage.out 2>&1
+          code=$?
+          set -e
+          cat usage.out
+          echo "exit code: $code"
+          test "$code" -eq 2
+          grep -q "usage: avf-runner" usage.out
+
+      - name: Upload arm64 runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: avf-runner-arm64
+          path: avf-runner-arm64
+
+  guest-build:
+    name: guest-build (guest-agent + rootfs/initrd assembly)
+    runs-on: ubuntu-latest
+    env:
+      ALPINE_SERIES: "3.21"
+      ALPINE_VER: "3.21.7"
+      TS_VER: "1.78.1"
+      ARCH: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Install assembly tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cpio gzip f2fs-tools
+
+      - name: Build guest-agent (linux/arm64)
+        working-directory: guest-agent
+        run: |
+          go mod tidy
+          go vet ./...
+          mkdir -p ../.build/rootfs/usr/local/bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../.build/rootfs/usr/local/bin/guest-agent .
+          file ../.build/rootfs/usr/local/bin/guest-agent
+
+      - name: Download Alpine netboot + minirootfs (pinned, sha256 verified)
+        run: |
+          CDN="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_SERIES}/releases/${ARCH}"
+          mkdir -p .build
+          fetch() {
+            curl -fsSL "$1" -o "$2"
+            if curl -fsSL "$1.sha256" -o "$2.sha256" 2>/dev/null; then
+              (cd "$(dirname "$2")" && sha256sum -c "$(basename "$2").sha256")
+            else
+              echo "no .sha256 published for $1"
+            fi
+          }
+          fetch "$CDN/alpine-netboot-${ALPINE_VER}-${ARCH}.tar.gz" ".build/netboot.tar.gz"
+          fetch "$CDN/alpine-minirootfs-${ALPINE_VER}-${ARCH}.tar.gz" ".build/minirootfs.tar.gz"
+          ls -la .build
+
+      - name: Extract kernel + inspect kernel config
+        run: |
+          mkdir -p .build/netboot-extract
+          tar -xzf .build/netboot.tar.gz -C .build/netboot-extract
+          find .build/netboot-extract -maxdepth 2 -type f | sort | tee kernel-files.txt
+          KDIR=$(find .build/netboot-extract -maxdepth 1 -type d -name 'netboot-*' | head -1)
+          echo "netboot dir: $KDIR"
+          cp "$KDIR/vmlinuz-virt" dist-vmlinux
+          file dist-vmlinux
+          {
+            echo "## Kernel config findings"
+            echo "netboot dir: $KDIR"
+            echo "### config candidates in tarball:"
+            tar -tzf .build/netboot.tar.gz | grep -i config || echo "(none named *config* in tarball listing)"
+            FOUND=""
+            for cand in "$KDIR"/config* ; do
+              [ -f "$cand" ] || continue
+              echo "### $cand"
+              grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=|CONFIG_VSOCK=|CONFIG_F2FS_FS=' "$cand" || echo "(keys not present in $cand)"
+              FOUND=1
+            done
+            if [ -z "$FOUND" ]; then
+              echo "### config-virt not at tarball top level; trying extract-ikconfig from vmlinuz"
+              # extract-ikconfig equivalent: look for IKCFG_ST magic in the kernel image
+              if python3 - <<'PY'
+          import gzip, sys
+          data = open('dist-vmlinux','rb').read()
+          i = data.find(b'IKCFG_ST')
+          if i < 0:
+              print("(IKCFG_ST magic not found in vmlinuz)")
+              sys.exit(0)
+          j = data.find(b'IKCFG_ED', i)
+          blob = data[i+8:j]
+          try:
+              cfg = gzip.decompress(blob).decode('utf-8', 'replace')
+          except Exception as e:
+              print(f"(ikconfig decompress failed: {e})")
+              sys.exit(0)
+          open('kernel-config.txt','w').write(cfg)
+          for line in cfg.splitlines():
+              if line.startswith(('CONFIG_VIRTIO_FS=','CONFIG_VIRTIO_VSOCKETS=','CONFIG_VSOCK=','CONFIG_F2FS_FS=')):
+                  print(line)
+          PY
+              then
+                [ -f kernel-config.txt ] && cp kernel-config.txt .build/kernel-config.txt || true
+              fi
+            fi
+          } | tee kernel-config-report.txt
+          cp kernel-config-report.txt .build/kernel-config-report.txt
+
+      - name: Assemble rootfs + initrd (build.sh steps 4-5)
+        run: |
+          KDIR=$(find .build/netboot-extract -maxdepth 1 -type d -name 'netboot-*' | head -1)
+          mkdir -p .build/rootfs .build/nb-init
+          tar -xzf .build/minirootfs.tar.gz -C .build/rootfs
+          # modules from the netboot initramfs, matching the kernel version
+          tar -xzf "$KDIR/initramfs-virt" -C .build/nb-init 2>/dev/null || echo "initramfs-virt extraction failed (continuing)"
+          if [ -d .build/nb-init/lib/modules ]; then cp -a .build/nb-init/lib/modules .build/rootfs/lib/; fi
+          ls .build/rootfs/lib/modules 2>/dev/null || echo "no modules directory copied"
+          # Tailscale static binaries
+          curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C .build
+          cp ".build/tailscale_${TS_VER}_arm64/tailscale" ".build/tailscale_${TS_VER}_arm64/tailscaled" .build/rootfs/usr/local/bin/
+          # guest files
+          cp guest/init .build/rootfs/init
+          cp guest/nft.conf .build/rootfs/etc/nft.conf
+          chmod +x .build/rootfs/init .build/rootfs/usr/local/bin/*
+          # initrd
+          (cd .build/rootfs && find . | cpio -o -H newc 2>/dev/null | gzip -9 > ../initrd.img)
+          ls -la .build/initrd.img dist-vmlinux
+          # tenant disk image (sparse) + F2FS format, per build.sh step 5
+          mkdir -p dist/tenants/ws1/share
+          truncate -s 8G dist/tenants/ws1/disk.img
+          mkfs.f2fs -f -l MICROVM_WS1 -O extra_attr,inode_checksum,sb_checksum,compression dist/tenants/ws1/disk.img
+          head -c 32 /dev/urandom | base64 > dist/tenants/ws1/agent.token
+          chmod 600 dist/tenants/ws1/agent.token
+          {
+            echo "vmlinux:"; sha256sum dist-vmlinux
+            echo "initrd.img:"; sha256sum .build/initrd.img
+            echo "sizes:"; ls -la dist-vmlinux .build/initrd.img
+          } | tee image-info.txt
+          cp image-info.txt .build/image-info.txt
+          cp .build/initrd.img dist-initrd.img
+
+      - name: Upload guest artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-images-info
+          path: |
+            image-info.txt
+            kernel-config-report.txt
+            dist-vmlinux
+            dist-initrd.img

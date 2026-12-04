@@ -1,0 +1,11 @@
+dist/
+.build/
+avf-runner-*
+dist-vmlinux
+dist-initrd.img
+*.out
+entitlements.txt
+kernel-config.txt
+kernel-config-report.txt
+kernel-files.txt
+image-info.txt

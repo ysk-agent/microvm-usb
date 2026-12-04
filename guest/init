@@ -1,0 +1,26 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /tmp /workspace /persist /var/run/tailscale
+mount -t devpts devpts /dev/pts; mount -t tmpfs tmpfs /tmp
+ip link set lo up
+
+# 永続ディスク (F2FS): フォーマットは build.sh 側の責務。ここではマウントのみ行い、
+# 未フォーマットなら失敗させる（黙って別 FS を作らない）
+mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/vda /persist
+mkdir -p /persist/work /persist/tailscale
+
+# 共有は受け渡し専用（熱い作業領域は /persist/work を使う。§2 D2）
+mount -t virtiofs workspace /workspace
+
+# 出口制御（§8.2 の nft ルールを適用）
+[ -f /persist/nft.rules ] && nft -f /persist/nft.rules || nft -f /etc/nft.conf
+
+AGENT_TOKEN_FILE=/persist/agent.token /usr/local/bin/guest-agent &
+
+# Tailscale は状態を永続ディスク内に置く（virtiofs には置かない。§0 #7）
+/usr/local/bin/tailscaled --tun=userspace-networking \
+  --state=/persist/tailscale/tailscaled.state \
+  --socket=/var/run/tailscale/tailscaled.sock >/tmp/tailscaled.log 2>&1 &
+
+exec /bin/sh

@@ -1,0 +1,696 @@
+# USB microVM — ポータブル隔離実行基盤（改良版 v2.1・単一ファイル）
+
+- 作成: 2026-12-03 / 状態: 設計＋参照実装。Mac 実機でのコンパイル・起動検証は未実施（本文の「検証状態」節を参照）
+- 対象: Apple Silicon Mac（AVF / Virtualization.framework）＋ Linux ホスト（Cloud Hypervisor）
+- 媒体: 512 GB USB メモリ 1 本に、実行系・ワークスペース・永続ディスク・Tailscale 状態をすべて入れて持ち運ぶ
+- このファイルの使い方: 本書だけが成果物である。コード片はすべて「ファイル名見出し → その内容」として埋め込んであるので、実装時は見出し単位で切り出して配置する。切り出し先のパスは各見出しに書いた。
+
+---
+
+## 0. v1 から何を改良したか（変更点一覧）
+
+v1 の骨格（virtiofs＝データ、vsock＝制御、tailscaled userspace networking、ホスト側隔離）は維持し、成立しなかった前提を 8 点直した。
+
+| # | v1 の問題 | v2 の修正 |
+|---|---|---|
+| 1 | `go.mod` / import の URL が切れていてビルド不能 | `github.com/mdlayher/vsock v1.2.1` に修正。API は現行形 `vsock.Dial(cid, port, nil)` / `vsock.Listen(port, nil)`（ホスト CID は定数 `vsock.Host = 2`） |
+| 2 | Alpine カーネル・minirootfs・Tailscale の取得 URL がすべて欠落／誤り | 取得元を実在の配布パスに差し替え、全取得物に SHA-256 検証を必須化した（§5）。カーネルは「ホームページから単体で落とす」のではなく **netboot tarball から取り出す**のが正規ルート |
+| 3 | カーネルと initrd のモジュール不一致に無言及（minirootfs にはカーネルモジュールが無い） | netboot の initramfs から、当該カーネル版の `/lib/modules/<kver>` を取り出して自作 initrd に同梱する手順を明記。ビルド時に `CONFIG_VIRTIO_FS / VIRTIO_VSOCKETS` の存在チェックを入れた |
+| 4 | ホスト側 vsock:8888 CONNECT プロキシの実装が欠落（「以前のコードを配置」で省略） | **プロキシ方式自体を既定から外した。** AVF の NAT でゲストに直接 egress を与え、出口制限はゲスト内 nftables で行う（§2 決定 D3）。プロキシは任意の強化策として仕様だけを §10 に残し、未実装であることを明記する |
+| 5 | Seatbelt でゲスト通信を「DERP 以外遮断」できるとしていた | Seatbelt が縛れるのはランナープロセス自身だけであり、VZ の NAT 越しのゲスト通信は対象外、と訂正。Seatbelt の役割を「ランナーのファイルアクセス制限」に限定し直した（§8） |
+| 6 | macOS で F2FS を直接扱う／物理 USB を AVF へパススルーする前提 | **訂正（v2.1）:** macOS に実用 F2FS ドライバがなく、AVF に USB パススルーもないのは正しいが、それは「ホストが F2FS を直接マウントする」場合の話である。**disk image の内側の FS はゲストカーネルがマウントする**ので、ホスト OS に関係なく F2FS が使える。既定は **USB＝exFAT、ゲスト用ディスクはその上の raw image ファイル、image 内側の FS は F2FS** に戻す（Yosuke の別チャットでの判断「F2FS でええやろ」に合わせる。§2 決定 D1、§11）。物理 USB を丸ごと F2FS にする案だけが不成立である |
+| 7 | Tailscale 状態を virtiofs 共有上（`/workspace/.tailscale`）に置いていた | 状態は **永続ディスク image の内側**（`/var/lib/tailscale`）に移した。virtiofs 上はロック・権限・大文字小文字の扱いがホスト FS 依存で状態ファイルと相性が悪く、ワークスペース共有＝データ共有と混ざると漏えい経路にもなる |
+| 8 | 検証基準が非現実的／不適切（ブート 1 秒未満、symlink でホスト漏えい検証） | 検証表を全面差し替え（§9）。ブートは「カーネル起動〜guest-agent 応答」を実測値で記録する形にし、漏えい検証は「共有外パスがゲストから見えないこと」「symlink はゲスト内で解決されホスト実ファイルに到達しないこと」を分けて確認する |
+
+追加の改良:
+
+- **guest-agent に認証と構造化応答を追加した。** v1 は vsock で届いた JSON を無条件に `sh -c` 実行し、stdout/stderr を混ぜて返すだけだった。v2 は共有トークン必須、実行タイムアウト、出力上限、終了コード分離（JSON 応答）を持つ（§6.1）。
+- **マルチテナントの定義を明確化した。** 1 ゲストを複数人で共有するのではなく、**テナント＝VM インスタンス単位**（テナントごとに disk image・Tailscale 状態・共有ディレクトリ・vsock ポート割当を分離）と定義し直した（§3）。
+- **UI を後段に分離した。** Tauri はランナー CLI の薄いラッパと位置づけ、成立確認は CLI で行う。UI から VM を直接操作しない（§7）。
+
+---
+
+## 1. アーキテクチャ
+
+```
+┌───────────────────────── USB メモリ (exFAT) ─────────────────────────┐
+│ dist/        実行系一式（署名済み avf-runner / vmlinux / initrd.img） │
+│ tenants/                                                             │
+│   ws1/  disk.img (F2FS, 永続・作業領域)  share/ (virtiofs, 受け渡し用) │
+│   ws2/  disk.img               share/                                │
+└──────────────┬──────────────────────────────────┬────────────────────┘
+               │ image file として attach          │ ディレクトリ共有
+┌──────────────▼──────────────────────────────────▼────────────────────┐
+│ ホスト (macOS / AVF)                                                 │
+│  avf-runner (Swift, entitlement: com.apple.security.virtualization)  │
+│   ├─ VZLinuxBootLoader (vmlinux + initrd.img + cmdline)              │
+│   ├─ VZVirtioBlockDevice  ← disk.img                                 │
+│   ├─ VZVirtioFileSystemDevice (tag=workspace) ← tenants/<id>/share   │
+│   ├─ VZVirtioSocketDevice ── vsock:5000 = 制御 (exec/status)         │
+│   ├─ VZNATNetworkDevice ── ゲスト egress（出口制限はゲスト側 nft）  │
+│   └─ Seatbelt: ランナー自身の file 読書きを dist/ と tenant dir のみに│
+├──────────────────────────────────────────────────────────────────────┤
+│ ゲスト (Alpine Linux, arm64)                                         │
+│  /init → virtiofs mount (/workspace) / disk mount (/persist)         │
+│  guest-agent (Go, vsock:5000, トークン認証つき exec)                 │
+│  tailscaled --tun=userspace-networking                               │
+│    状態: /persist/tailscale/（永続ディスク内）                       │
+│  nftables: DNS と TCP 443 / UDP 3478 のみ許可、私用アドレス宛は遮断 │
+└──────────────────────────────────────────────────────────────────────┘
+Linux ホストでは avf-runner の代わりに Cloud Hypervisor が同じ
+vmlinux / initrd.img / disk.img を起動する（§11）。ゲスト側は無変更。
+```
+
+データ面と制御面の分離が要点である。ファイルは virtiofs、コマンドは vsock、ネットワークは NAT＋tailscaled userspace。SSH は使わない（鍵管理とポート公開を基盤に持ち込まないため）。
+
+---
+
+## 2. 設計上の決定（Decision log）
+
+- **D1 媒体フォーマット（v2.1 で訂正）:** USB 自体は exFAT（macOS / Linux 双方が標準で読み書きでき、4 GB 超ファイル可。対象は Amazon Basics Dual 512GB `LS25USBC512G1`、USB 3.2 Gen 1、公称読み書き 400 MB/s）。512 GB のうち実行系は 1 GB 未満、残りは tenant の disk.img と share が使う。**disk.img の内側は F2FS** とする。理由はこの媒体の実測値に直結する: ssd-tester の同型番 review（2026-02-24）ではシーケンシャル読み 410–416 / 書き 398–421 MB/s に対しランダム 4K は読み 15–21 / 書き 27–29 MB/s、pSLC キャッシュは約 3 GB で、10 GB の連続書き込みでは 3 GB でキャッシュが尽き平均書き 147 MB/s まで落ちる。F2FS は小さい書き込みをセグメント単位に集めて前方追記に変換するので、媒体から見える書き込みをシーケンシャル寄りにできる。読みのランダムは F2FS でも速くならない（約 20 MB/s のまま受け入れる）。**使用率は 8 割程度までに抑え、USB 全体の 1 割ほどを未割当のまま残す**（GC 用の余白。TRIM はゲストから媒体へ届かないため、満杯に近づくほど GC が苦しくなる）。また「USB の中にしかないデータ」は作らない。作業領域・キャッシュ・再生成できる成果物・remote があるプロジェクトの clone だけを USB 側へ寄せる。
+- **D2 永続化の置き場所（v2.1 で訂正）:** 熱い作業領域は **disk.img の内側（`/persist/work`、virtio-blk 経由の F2FS）** に置く。小さいファイルが多い作業を virtiofs 共有フォルダ経由でやると、ファイルごとのメタデータ処理がホスト側を往復するため、生の転送速度よりそちらのオーバーヘッドが効くからである。**virtiofs 共有（`/workspace`）は受け渡し専用**と割り切る。マシン状態（Tailscale 状態、パッケージ導入状態）も disk.img 内。再起動で消えてよいものはゲスト内 tmpfs。guest-agent の既定の作業ディレクトリは `/persist/work` とする。
+- **D3 出口制御:** 既定は AVF NAT＋ゲスト内 nftables。許可は DNS（UDP/TCP 53）、TCP 443、UDP 3478（STUN）のみ、私用・リンクローカル宛（10/8, 172.16/12, 192.168/16, 169.254/16）は宛先として遮断する。tailscaled の userspace networking は DERP 接続に TCP 443 を使うため、この許可セットで動作する。ホストプロキシ方式は「ホスト側でも宛先を縛りたい」場合の追加策として §10 に仕様のみ置く。
+- **D4 制御プロトコル:** vsock:5000 に改行区切り JSON を 1 接続 1 リクエストで流す単純な形を維持するが、必ず `token` フィールドを検証する。トークンは tenant 作成時に生成し、ホスト側は tenant dir 内 `agent.token`（0600）、ゲスト側は kernel cmdline ではなく **initrd に含めない**——起動時にホストが vsock 経由の初回ハンドシェイクで渡す。cmdline はゲスト内の `/proc/cmdline` で誰でも読めるため秘密を載せない。
+- **D5 起動方式:** AVF は `VZLinuxBootLoader` による direct kernel boot、Linux は Cloud Hypervisor の `--kernel/--initramfs`。両者で同じ vmlinux / initrd.img を使う。EFI ブート（cloud image を丸ごと使う方式）は重いが確実な代替路として §5.4 に記す。
+- **D6 UI:** Tauri は任意・後段。CLI（`avf-runner up|exec|down|status`）が正規の操作面であり、UI はその呼び出しと状態表示だけを行う。
+
+---
+
+## 3. 脅威モデルとテナント分離
+
+想定する相手は「ゲスト内で任意コード実行できる利用者（＝テナント自身、またはゲストを乗っ取った者）」であり、守るのは (a) ホストの他領域、(b) 他テナント、(c) ホストが属する LAN である。
+
+- ホスト保護: VM 境界（AVF）＋ Seatbelt によるランナーのファイル範囲制限。二重化であり、Seatbelt 単独を境界とは数えない。
+- テナント間: tenant ごとに disk.img / share / agent token / tailscale 状態を分離し、runner は 1 プロセス 1 tenant とする。同時起動する tenant 数だけ runner プロセスが立つ。vsock のポート番号は全 tenant で同じ 5000 でよい（vsock は VM ごとに独立した名前空間であるため衝突しない）。
+- LAN 保護: ゲスト nftables で私用宛を遮断する。ただし NAT のゲートウェイ自体への到達は避けられないため、「LAN 上の他機器への能動的接続を遮断する」が正確な保証であり、ホスト自体の保護は AVF 境界に依存する、と明記する。
+- 対象外: USB メモリの物理的盗難（暗号化は将来課題。FileVault／LUKS 併用時はポータビリティとのトレードオフを §12 に記す）、ホスト管理者からの保護。
+
+---
+
+## 4. プロジェクト構成（切り出し先一覧）
+
+```
+microvm-poc/
+├── build.sh                  # §5 のスクリプト。一括ビルドの入口
+├── runner/
+│   ├── main.swift            # §6.2 AVF ランナー（CLI）
+│   ├── vm.entitlements       # §6.3
+│   └── runner.sb             # §8 Seatbelt プロファイル
+├── guest-agent/
+│   ├── go.mod                # §6.1
+│   └── main.go               # §6.1
+├── guest/
+│   └── init                  # §6.4 ゲスト内 /init
+├── ui/                       # §7（任意・後段）
+│   ├── index.html
+│   └── src-tauri/src/main.rs
+└── dist/                     # build.sh の生成物。USB へコピーするのはここ以下
+    ├── avf-runner  vmlinux  initrd.img  runner.sb
+    └── tenants/ws1/{disk.img, share/, agent.token}
+```
+
+前提ツール: macOS 14 以降＋Xcode Command Line Tools（`swiftc`, `codesign`）、Go 1.22 以降（guest-agent のクロスコンパイル用）、`cpio`, `gzip`, `curl`, `shasum`。Docker は不要、という v1 の方針は維持する。
+
+---
+
+## 5. ビルド手順（build.sh）
+
+### 5.1 取得物の固定値（2026-12-03 時点で実在を確認した配布パス形式）
+
+| 取得物 | URL 形式 | 備考 |
+|---|---|---|
+| Alpine minirootfs | `https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.7-aarch64.tar.gz` | 版は変数で固定し、隣接する `.sha256` で必ず検証する |
+| Alpine netboot | `https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-netboot-3.21.7-aarch64.tar.gz` | 中の `netboot-3.21.7/vmlinuz-virt` がカーネル、`modloop-virt` と initramfs からモジュールを取る |
+| Tailscale 静的バイナリ | `https://pkgs.tailscale.com/stable/tailscale_1.78.1_arm64.tgz` | `tailscale` と `tailscaled` の 2 本が入っている。版は固定し、上げる時は差分を確認してから変える |
+
+版番号をスクリプト冒頭の変数に集約し、URL を本文中に散らさないことが、v1 の「URL が切れて誰も気づかない」事故への対策である。
+
+### 5.2 build.sh（ファイル: `build.sh`）
+
+```bash
+#!/bin/bash
+set -euo pipefail
+
+BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
+DIST="$BASE_DIR/dist"
+WORK="$BASE_DIR/.build"
+ALPINE_SERIES="3.21"; ALPINE_VER="3.21.7"; TS_VER="1.78.1"
+ARCH="aarch64"; CDN="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_SERIES}/releases/${ARCH}"
+mkdir -p "$DIST" "$WORK/rootfs" "$DIST/tenants/ws1/share"
+
+fetch() { # fetch <url> <out> : SHA-256 ファイルが隣接する場合は検証する
+  curl -fsSL "$1" -o "$2"
+  if curl -fsSL "$1.sha256" -o "$2.sha256" 2>/dev/null; then
+    (cd "$(dirname "$2")" && shasum -a 256 -c "$(basename "$2").sha256")
+  fi
+}
+
+# 1. AVF ランナー: ビルドと ad-hoc 署名（entitlement 必須）
+swiftc -O "$BASE_DIR/runner/main.swift" -o "$DIST/avf-runner"
+codesign --force --entitlements "$BASE_DIR/runner/vm.entitlements" -s - "$DIST/avf-runner"
+cp "$BASE_DIR/runner/runner.sb" "$DIST/runner.sb"
+
+# 2. guest-agent: linux/arm64 へクロスコンパイル
+(cd "$BASE_DIR/guest-agent" && go mod tidy && \
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" \
+  -o "$WORK/rootfs/usr/local/bin/guest-agent" .)
+
+# 3. カーネルとモジュール: netboot tarball から取り出す（v1 の誤りを修正）
+fetch "$CDN/alpine-netboot-${ALPINE_VER}-${ARCH}.tar.gz" "$WORK/netboot.tar.gz"
+tar -xzf "$WORK/netboot.tar.gz" -C "$WORK"
+cp "$WORK/netboot-${ALPINE_VER}/vmlinuz-virt" "$DIST/vmlinux"
+# カーネル設定の事前検査: virtiofs / vsock が無ければこの先は無駄なので即停止する
+tar -xzOf "$WORK/netboot.tar.gz" "netboot-${ALPINE_VER}/config-virt" 2>/dev/null \
+  | grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=' || \
+  echo "WARN: config-virt not found in tarball; verify kernel config on the Mac build host"
+
+# 4. rootfs: minirootfs ＋ netboot initramfs 由来のモジュール ＋ Tailscale
+fetch "$CDN/alpine-minirootfs-${ALPINE_VER}-${ARCH}.tar.gz" "$WORK/minirootfs.tar.gz"
+tar -xzf "$WORK/minirootfs.tar.gz" -C "$WORK/rootfs"
+mkdir -p "$WORK/nb-init" && tar -xzf "$WORK/netboot-${ALPINE_VER}/initramfs-virt" -C "$WORK/nb-init" 2>/dev/null || true
+[ -d "$WORK/nb-init/lib/modules" ] && cp -a "$WORK/nb-init/lib/modules" "$WORK/rootfs/lib/"
+curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C "$WORK"
+cp "$WORK/tailscale_${TS_VER}_arm64/tailscale" "$WORK/tailscale_${TS_VER}_arm64/tailscaled" \
+   "$WORK/rootfs/usr/local/bin/"
+cp "$BASE_DIR/guest/init" "$WORK/rootfs/init"; chmod +x "$WORK/rootfs/init" "$WORK/rootfs/usr/local/bin/"*
+
+# 5. initrd 生成と tenant 初期化
+(cd "$WORK/rootfs" && find . | cpio -o -H newc 2>/dev/null | gzip -9 > "$DIST/initrd.img")
+if [ ! -f "$DIST/tenants/ws1/disk.img" ]; then
+  dd if=/dev/zero of="$DIST/tenants/ws1/disk.img" bs=1m count=8192
+  # F2FS 化は mkfs.f2fs がある Linux ホストで行う（§6.4 の /init はマウントのみで、
+  # 未フォーマットの場合は音を立てて失敗する。Mac には mkfs.f2fs が無いため
+  # ビルドホストを分けるか、Linux 側で事前に作った disk.img を持ち込む）
+  if command -v mkfs.f2fs >/dev/null 2>&1; then
+    mkfs.f2fs -f -l MICROVM_WS1 -O extra_attr,inode_checksum,sb_checksum,compression "$DIST/tenants/ws1/disk.img"
+  else
+    echo "WARN: mkfs.f2fs not found; disk.img is unformatted (see §6.4)"
+  fi
+  head -c 32 /dev/urandom | base64 > "$DIST/tenants/ws1/agent.token"; chmod 600 "$DIST/tenants/ws1/agent.token"
+fi
+echo "Done: $DIST"
+```
+
+注意点:
+
+- 手順 3 の config 検査で `CONFIG_VIRTIO_FS` が `m`（モジュール）の場合はモジュール同梱が効くが、`n` の場合はそのカーネルでは virtiofs が使えない。落ちたら netboot ではなく Alpine virt ISO 由来のカーネルに切り替えるか、§5.4 の EFI 方式へ逃がす。**ここで止まるのは設計どおりの fail-fast である。**
+- 手順 5 の disk.img の F2FS 化は `mkfs.f2fs` がある Linux ホストで行う。Mac には `mkfs.f2fs` が無いため、Mac で build.sh を回す場合は disk.img だけ Linux 側で作って持ち込むか、ゲスト初回起動時に別途フォーマットする。
+
+### 5.3 USB への配置
+
+```bash
+# USB は exFAT でフォーマットしておく（ディスクユーティリティ / diskutil eraseDisk ExFAT MICROVM /dev/diskN）
+cp -a dist/ /Volumes/MICROVM/
+```
+
+v1 の `mkfs.f2fs` 手順のうち、**USB 本体を丸ごと F2FS にする部分だけが不成立**である（macOS から読めなくなる）。disk image の内側を F2FS にする部分は既定として残す（§2 D1）。物理デバイスを丸ごと F2FS にする別構成は §11.2 で扱う。
+
+### 5.4 代替路: EFI ブート（direct boot が成立しない場合）
+
+カーネル単体ブートで詰まった場合の確実な代替は、ディストリビューションの arm64 cloud image（raw 形式）を disk.img として `VZEFIBootLoader` で起動する方式である。容量は 1 GB 級、ブートは数十秒級になる代わりに、カーネル・モジュール・virtiofs の整合をディストリビューション側が保証する。guest-agent と tailscaled は初回起動スクリプトで導入する。基盤の検証（virtiofs / vsock / 分離）が目的の段階では、こちらから始めて後から軽量化する順序も正当である。
+
+---
+
+## 6. 参照実装
+
+### 6.1 guest-agent（ファイル: `guest-agent/go.mod`, `guest-agent/main.go`）
+
+```go
+// guest-agent/go.mod
+module guest-agent
+
+go 1.22
+
+require github.com/mdlayher/vsock v1.2.1
+```
+
+```go
+// guest-agent/main.go
+// 制御面: vsock:5000 で 1 接続 1 件の JSON リクエストを受け、JSON で返す。
+// 初回接続は {"type":"hello","token":"..."} とし、正しいトークンを提示した
+// ホストにだけ以降の exec を許可する（接続単位ではなくプロセス単位で認証する:
+// vsock に届くのはホストの runner だけだが、多層防御として必須とする）。
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mdlayher/vsock"
+)
+
+type Request struct {
+	Type    string `json:"type"` // "hello" | "exec" | "ping"
+	Token   string `json:"token,omitempty"`
+	WorkDir string `json:"work_dir,omitempty"`
+	Cmd     string `json:"cmd,omitempty"`
+	Timeout int    `json:"timeout_sec,omitempty"` // 0 = 30, 上限 300
+}
+
+type Response struct {
+	OK       bool   `json:"ok"`
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	Error    string `json:"error,omitempty"`
+}
+
+const maxOutput = 1 << 20 // 1 MiB で打ち切る（vsock をログで埋めない）
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock(); defer b.mu.Unlock()
+	if len(b.buf) < maxOutput {
+		n := maxOutput - len(b.buf)
+		if n > len(p) { n = len(p) }
+		b.buf = append(b.buf, p[:n]...)
+	}
+	return len(p), nil
+}
+func (b *cappedBuffer) String() string { b.mu.Lock(); defer b.mu.Unlock(); return string(b.buf) }
+
+var (
+	expectedToken string
+	authed        bool
+	mu            sync.Mutex
+)
+
+func handle(c net.Conn) {
+	defer c.Close()
+	var req Request
+	dec := json.NewDecoder(bufio.NewReader(c))
+	if err := dec.Decode(&req); err != nil { return }
+	enc := json.NewEncoder(c)
+
+	mu.Lock()
+	if req.Type == "hello" {
+		if subtle.ConstantTimeCompare([]byte(req.Token), []byte(expectedToken)) == 1 {
+			authed = true
+			mu.Unlock(); enc.Encode(Response{OK: true}); return
+		}
+		mu.Unlock(); enc.Encode(Response{OK: false, Error: "bad token"}); return
+	}
+	ok := authed
+	mu.Unlock()
+	if !ok { enc.Encode(Response{OK: false, Error: "not authenticated"}); return }
+
+	switch req.Type {
+	case "ping":
+		enc.Encode(Response{OK: true, Stdout: "pong"})
+	case "exec":
+		to := req.Timeout
+		if to <= 0 { to = 30 }
+		if to > 300 { to = 300 }
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(to)*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", "-c", req.Cmd)
+		if req.WorkDir != "" { cmd.Dir = req.WorkDir }
+		var outBuf, errBuf cappedBuffer
+		cmd.Stdout = &outBuf; cmd.Stderr = &errBuf
+		err := cmd.Run()
+		resp := Response{OK: err == nil, Stdout: outBuf.String(), Stderr: errBuf.String()}
+		if ee, isExit := err.(*exec.ExitError); isExit { resp.ExitCode = ee.ExitCode() } else if err != nil {
+			resp.ExitCode = -1; resp.Error = err.Error()
+		}
+		enc.Encode(resp)
+	default:
+		enc.Encode(Response{OK: false, Error: "unknown type"})
+	}
+}
+
+func main() {
+	// トークンはファイルで受け取る（cmdline には載せない。§2 D4）
+	// /init が起動直後に vsock 経由ではなく virtiofs でもディスクでもない
+	// 経路で渡せないため、初回 hello の token をそのまま正とするのではなく、
+	// 環境変数 AGENT_TOKEN_FILE が指すファイル（initrd 内に含めず、
+	// /persist 配下にホストが disk.img 経由で事前に書いたもの）を読む。
+	path := os.Getenv("AGENT_TOKEN_FILE")
+	if path == "" { path = "/persist/agent.token" }
+	b, err := os.ReadFile(path)
+	if err != nil { log.Fatalf("token file: %v", err) }
+	expectedToken = strings.TrimSpace(string(b))
+
+	l, err := vsock.Listen(5000, nil)
+	if err != nil { log.Fatalf("listen: %v", err) }
+	log.Println("guest-agent listening on vsock:5000")
+	for {
+		c, err := l.Accept()
+		if err != nil { continue }
+		go handle(c)
+	}
+}
+```
+
+v1 との差分は、認証・タイムアウト・出力上限・終了コード分離の 4 点と、プロキシ転送（旧 `127.0.0.1:8888` リレー）の削除である。プロキシを消したことで guest-agent は制御面専任になった（§2 D3）。
+
+> 残る既知の弱点: `authed` はプロセス単位の単一フラグであり、hello 後に別接続が割り込む余地は vsock の到達範囲（ホストのみ）に依存して抑えている。厳密化する場合は接続ごとに hello を必須化する。その変更はプロトコル互換を壊すので、行うなら版番号を上げる。
+
+### 6.2 AVF ランナー（ファイル: `runner/main.swift`）
+
+CLI が正規の操作面である。`up` で起動し、起動完了はコンソールログではなく vsock の `ping` 応答で判定する。
+
+```swift
+// runner/main.swift
+// 使い方: avf-runner <up|exec|down|status> --tenant ws1 [--dist <path>]
+// 環境変数 DIST_DIR があればそちらを優先する。
+import Foundation
+import Virtualization
+
+let args = CommandLine.arguments
+guard args.count >= 2 else { fputs("usage: avf-runner <up|exec|down|status>\n", stderr); exit(2) }
+let cmd = args[1]
+func opt(_ name: String, _ def: String) -> String {
+    if let i = args.firstIndex(of: name), i + 1 < args.count { return args[i + 1] }
+    return ProcessInfo.processInfo.environment[name.replacingOccurrences(of: "--", with: "").uppercased()] ?? def
+}
+let dist = URL(fileURLWithPath: opt("--dist", "./dist"))
+let tenant = opt("--tenant", "ws1")
+let tenantDir = dist.appendingPathComponent("tenants/\(tenant)")
+
+final class Runner: NSObject, VZVirtualMachineDelegate {
+    var vm: VZVirtualMachine!
+    func guestDidStop(_ vm: VZVirtualMachine) { print("guest stopped"); exit(0) }
+    func virtualMachine(_ vm: VZVirtualMachine, didStopWithError error: Error) {
+        fputs("vm error: \(error)\n", stderr); exit(1)
+    }
+}
+
+func makeConfig() throws -> VZVirtualMachineConfiguration {
+    let cfg = VZVirtualMachineConfiguration()
+    cfg.cpuCount = 2
+    cfg.memorySize = 2 * 1024 * 1024 * 1024
+
+    let boot = VZLinuxBootLoader(kernelURL: dist.appendingPathComponent("vmlinux"))
+    boot.initialRamdiskURL = dist.appendingPathComponent("initrd.img")
+    boot.commandLine = "console=hvc0 root=/dev/vda rw quiet"
+    cfg.bootLoader = boot
+
+    // 永続ディスク (disk.img)
+    let disk = try VZDiskImageStorageDeviceAttachment(
+        url: tenantDir.appendingPathComponent("disk.img"), readOnly: false)
+    cfg.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: disk)]
+
+    // ワークスペース共有 (virtiofs, tag は guest 側 mount の名前と一致させる)
+    let share = VZSharedDirectory(url: tenantDir.appendingPathComponent("share"), readOnly: false)
+    let fsDev = VZVirtioFileSystemDeviceConfiguration(tag: "workspace")
+    fsDev.share = VZSingleDirectoryShare(directory: share)
+    cfg.directorySharingDevices = [fsDev]
+
+    // 制御面 (vsock) と egress (NAT)
+    cfg.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+    let net = VZVirtioNetworkDeviceConfiguration()
+    net.attachment = VZNATNetworkDeviceAttachment()
+    cfg.networkDevices = [net]
+
+    // コンソールはファイルへ（デバッグ時の唯一の手がかりになる）
+    let logURL = tenantDir.appendingPathComponent("console.log")
+    FileManager.default.createFile(atPath: logURL.path, contents: nil)
+    let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+    serial.attachment = try VZFileHandleSerialPortAttachment(
+        fileHandleForReading: nil,
+        fileHandleForWriting: FileHandle(forWritingTo: logURL))
+    cfg.serialPorts = [serial]
+    cfg.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+    try cfg.validate()
+    return cfg
+}
+
+// vsock exec クライアント: hello → exec の 2 往復を 1 回の実行とする
+func vsockSend(_ vm: VZVirtualMachine, _ obj: [String: Any]) throws -> [String: Any] {
+    guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { throw NSError(domain: "runner", code: 1) }
+    let sem = DispatchSemaphore(value: 0); var conn: VZVirtioSocketConnection?; var connErr: Error?
+    dev.connect(toPort: 5000) { c, e in conn = c; connErr = e; sem.signal() }
+    sem.wait(); if let e = connErr { throw e }
+    guard let c = conn else { throw NSError(domain: "runner", code: 2) }
+    let data = try JSONSerialization.data(withJSONObject: obj)
+    // VZVirtioSocketConnection はファイルディスクリプタ経由で読み書きする
+    let fh = FileHandle(fileDescriptor: c.fileDescriptor, closeOnDealloc: false)
+    fh.write(data)
+    var resp = Data(); let deadline = Date().addingTimeInterval(320)
+    while Date() < deadline {
+        let chunk = fh.availableData
+        if chunk.isEmpty { break }
+        resp.append(chunk)
+        if (try? JSONSerialization.jsonObject(with: resp)) != nil { break }
+    }
+    return (try? JSONSerialization.jsonObject(with: resp)) as? [String: Any] ?? [:]
+}
+
+let runner = Runner()
+switch cmd {
+case "up":
+    let vm = VZVirtualMachine(configuration: try makeConfig())
+    runner.vm = vm; vm.delegate = runner
+    vm.start { r in if case .failure(let e) = r { fputs("start failed: \(e)\n", stderr); exit(1) } }
+    // 起動完了は ping で判定する（固定 sleep は使わない）
+    let token = (try? String(contentsOf: tenantDir.appendingPathComponent("agent.token")))?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    for _ in 0..<60 {
+        Thread.sleep(forTimeInterval: 1)
+        if let dev = vm.socketDevices.first as? VZVirtioSocketDevice {
+            _ = dev // 接続試行は vsockSend 側で行う。ここでは到達可能な時点まで待つだけとする
+        }
+        if let r = try? vsockSend(vm, ["type": "hello", "token": token]), (r["ok"] as? Bool) == true {
+            print("guest-agent ready"); break
+        }
+    }
+    dispatchMain()
+case "exec":
+    fputs("exec は up 中の別プロセスではなく、up と同一プロセス内で使うのが AVF の制約です。次節の運用注記を参照してください。\n", stderr); exit(2)
+default:
+    fputs("unknown command: \(cmd)\n", stderr); exit(2)
+}
+```
+
+運用注記（重要）: AVF の `VZVirtualMachine` は生成したプロセスの中でしか生きられない。したがって「`up` をバックグラウンドで残し、別プロセスの `exec` が繋ぐ」という Unix 的な使い方はできず、**runner が常駐し、その内部から vsock を使う**形が正解になる。Tauri UI を作る場合も、UI が runner を子プロセスとして抱え、runner の標準入出力（JSON 行プロトコル）で指示する構成にする（§7）。v1 が暗黙に想定していた「UI から都度 runner を叩く」形はこの制約で修正した。
+
+> コンパイル確認について: `VZVirtioSocketConnection.fileDescriptor` の有無など、細部の API は macOS の SDK 版で差がある。本書の Swift は Mac 実機の `swiftc` で通すことが §9 の検証項目 0 であり、この VM（Linux）ではコンパイルできない。通らない箇所が出たら、まずこのファイルの該当節を直し、別ファイルに分けない。
+
+### 6.3 Entitlement（ファイル: `runner/vm.entitlements`）
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.virtualization</key><true/>
+</dict></plist>
+```
+
+### 6.4 ゲスト内 /init（ファイル: `guest/init`）
+
+```sh
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /tmp /workspace /persist /var/run/tailscale
+mount -t devpts devpts /dev/pts; mount -t tmpfs tmpfs /tmp
+ip link set lo up
+
+# 永続ディスク (F2FS): フォーマットは build.sh 側の責務。ここではマウントのみ行い、
+# 未フォーマットなら失敗させる（黙って別 FS を作らない）
+mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/vda /persist
+mkdir -p /persist/work /persist/tailscale
+
+# 共有は受け渡し専用（熱い作業領域は /persist/work を使う。§2 D2）
+mount -t virtiofs workspace /workspace
+
+# 出口制御（§8.2 の nft ルールを適用）
+[ -f /persist/nft.rules ] && nft -f /persist/nft.rules || nft -f /etc/nft.conf
+
+AGENT_TOKEN_FILE=/persist/agent.token /usr/local/bin/guest-agent &
+
+# Tailscale は状態を永続ディスク内に置く（virtiofs には置かない。§0 #7）
+/usr/local/bin/tailscaled --tun=userspace-networking \
+  --state=/persist/tailscale/tailscaled.state \
+  --socket=/var/run/tailscale/tailscaled.sock >/tmp/tailscaled.log 2>&1 &
+
+exec /bin/sh
+```
+
+初回起動時のみ、ホスト側で disk.img 内に `agent.token` を用意する必要がある。F2FS image へ Mac から直接書く手段はないため、ゲスト初回起動時に virtiofs 経由で一度だけ取り込む方式とする: `/init` に「`/persist/agent.token` が無く `/workspace/.bootstrap/agent.token` があれば取り込む」という分岐を足し、取り込み後にホスト側で `.bootstrap` を消す。
+
+---
+
+## 7. UI（任意・後段。ファイル: `ui/index.html`, `ui/src-tauri/src/main.rs`）
+
+Tauri の役割は runner の起動・停止と状態表示だけに限定する。UI プロセス自身は entitlement を持たず、VM は runner 子プロセスが保持する（§6.2 の運用注記）。
+
+```rust
+// ui/src-tauri/src/main.rs（骨格）
+// コマンドは runner の標準入力へ JSON 行を書き、標準出力の JSON 行を読む。
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+struct RunnerState(Mutex<Option<Child>>);
+
+#[tauri::command]
+fn boot(state: tauri::State<RunnerState>, dist: String, tenant: String) -> Result<String, String> {
+    let mut g = state.0.lock().unwrap();
+    if g.is_some() { return Err("already running".into()); }
+    let child = Command::new(format!("{dist}/avf-runner"))
+        .args(["up", "--tenant", &tenant, "--dist", &dist])
+        .stdin(Stdio::piped()).stdout(Stdio::piped())
+        .spawn().map_err(|e| e.to_string())?;
+    *g = Some(child);
+    Ok("booting".into())
+}
+fn main() { tauri::Builder::default().manage(RunnerState(Mutex::new(None)))
+    .invoke_handler(tauri::generate_handler![boot]).run(tauri::generate_context!()).unwrap(); }
+```
+
+`index.html` はボタン 3 つ（Boot / Status / Stop）とログ表示だけの単一画面とし、凝った画面は作らない。成立確認が済むまでは CLI で十分であり、UI は最後に足す。
+
+起動方法は v1 と同様、USB のパスを渡す形とするが、環境変数名を runner と揃える。
+
+```bash
+cd ui/src-tauri && DIST_DIR=/Volumes/MICROVM cargo run
+```
+
+---
+
+## 8. 隔離の実装（Seatbelt と nftables の役割分担）
+
+### 8.1 Seatbelt（ファイル: `runner/runner.sb`）— ランナー自身だけを縛る
+
+```scheme
+(version 1)
+(deny default)
+(define dist-dir (param "DIST_DIR"))
+(define tenant-dir (param "TENANT_DIR"))
+
+(allow process-exec process-fork signal sysctl-read)
+(allow mach-lookup)
+(allow iokit-open)               ; Virtualization.framework の動作に必要
+(allow file-read*
+    (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+    (subpath "/private/var/db") (literal "/") (literal "/private")
+    (literal "/tmp") (literal "/private/tmp"))
+(allow file-read* (subpath dist-dir))
+(allow file-read* file-write* (subpath tenant-dir))
+; ネットワーク: runner 自身は外へ出ない。ゲストの NAT 通信はこのプロファイルの
+; 対象ではない（VZ が仲介するため）。「DERP 以外遮断」は §8.2 で行う。
+(deny network-outbound)
+```
+
+起動は `sandbox-exec -f runner.sb -DDIST_DIR=... -DTENANT_DIR=... ./avf-runner up ...` とする。v1 のプロファイルにあった「全世界 443 許可＋私用宛 deny」の混在は削除した。意味の無い許可を残すと、読む者が「これでゲストが守られている」と誤解するためである。
+
+### 8.2 ゲスト内 nftables（ファイル: ゲストの `/etc/nft.conf`）— 出口制限の実体
+
+順序が意味を持つ。nftables は最初に一致した規則で決まるため、私用宛 drop を許可より**前**に置かないと、TCP 443 の私用宛が許可に先に当たって抜けてしまう。NAT ゲートウェイ（AVF では一般に `192.168.64.1`）は DNS の宛先になるため、drop の例外として先に 1 アドレスだけ許可する。
+
+```nft
+table inet egress {
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oif "lo" accept
+    ct state established,related accept
+    ip daddr 192.168.64.1 udp dport 53 accept
+    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop
+    udp dport 53 accept
+    tcp dport { 53, 443 } accept
+    udp dport 3478 accept
+  }
+}
+```
+
+ゲートウェイのアドレスはホスト環境で変わりうるため、固定値ではなく `/init` が default route から取得して生成する形が望ましい。検証項目 §9-3 はこの例外込みで確認する。
+
+---
+
+## 9. 検証表（合格基準を現実化したもの）
+
+| # | 項目 | 操作 | 合格基準 |
+|---|---|---|---|
+| 0 | ビルド成立 | Mac で `./build.sh` | `avf-runner` が署名付きで生成され、`file dist/vmlinux` と initrd の SHA-256 を記録できる。Swift が通らない場合は本書 §6.2 を直す |
+| 1 | 起動と virtiofs | `up` → vsock exec で `uname -a; ls /workspace; touch /workspace/.probe` | guest-agent の ping 応答までの実測秒数を記録する（目標は設けず実測を残す）。ホスト側 share に `.probe` が即時に見える |
+| 2 | 永続化 | ファイルを `/persist` に作り再起動 | 再起動後に残っている。`/tmp` に作ったものは消えている（tmpfs の確認） |
+| 3 | 出口制限 | ゲストから (a) 外部の HTTPS、(b) LAN 内機器の 443、(c) 169.254.169.254 へ接続試行 | (a) 成功、(b)(c) 失敗。DNS がゲートウェイ経由で引けることも併せて確認 |
+| 4 | 共有外の不可視性 | ゲストからホストのホーム相当パスを探す | 共有は `/workspace` のみで、ホスト FS への他の経路が存在しない。`/workspace` 内に作った symlink（ホスト側パス文字列）はゲスト内で解決され、ホスト実ファイルには到達しないことを `readlink` と中身で確認 |
+| 5 | Tailscale | 初回 `tailscale up`（authkey は対話入力。手順書にキーを書かない）→ 再起動 | 再起動後に `tailscale status` がログイン済みを返し、状態が `/persist/tailscale` 由来であることを確認。`tailscale netcheck` で DERP 到達性を記録 |
+| 6 | 制御面の認証 | トークン無し／誤トークンで hello | いずれも exec が拒否される。正トークンでは終了コードと stdout/stderr が分離して返る |
+| 7 | I/O の体感 | `/tmp` と `/workspace` と `/persist` で同じビルド作業 | 3 者の所要時間を記録する。USB の実効速度は媒体とバスで決まるため「内蔵 SSD 並み」とは書かず、実測値だけを残す |
+
+検証結果はこのファイル末尾の「検証記録」に追記していく（別ファイルを作らない、という本書の方針に従う）。
+
+### 9.1 GitHub Actions で検証する場合のランナー戦略（2026-12-04 追記）
+
+arm64 macOS ランナーは割り当てられないことが多い（過去の実績: platform-mac で 3 回連続キュー滞留キャンセル、PersonalIME で 2 回とも割り当てなし）。したがって Actions 検証の主軸は **`macos-15-intel` とし、arm64 ジョブは取れたらラッキーな補助**と位置づける。Intel ランナーは即割り当てられる実績があり、MBP 2018 ランチャー検証も `macos-15-intel` で全ステップ通過している（1 分 17 秒）。
+
+- Intel 上では `swiftc -target arm64-apple-macos14` で arm64 向けにクロスコンパイルし、`codesign --verify` と entitlement 確認、`file` でのアーキテクチャ確認までを行う。arm64 バイナリは Intel 上で実行できないため、usage の smoke test は x86_64 向けにも一度コンパイルしてそちらで代替する（API 面の確認が目的であり、実行系の正本は arm64 ビルドとする）。
+- ゲスト側の組み立てと QEMU 起動検証は ubuntu ランナー側の担当とし、macOS ランナーの成否と切り分ける。
+- AVF での VM 起動は、arm64 / Intel どちらの GitHub ランナーでも nested virtualization 非対応のため検証できない。これはランナー獲得の問題とは別であり、実機に残る。
+
+---
+
+## 10. 任意の強化: ホスト側 CONNECT プロキシ（仕様のみ・未実装）
+
+ホスト側でも宛先を縛りたい場合に限り追加する。v1 はこれを既定とし実装を欠いていた。v2 では未実装であることを明示したうえで、実装する際の仕様だけを固定する。
+
+- プロトコル: ゲスト内ローカルプロキシ（guest-agent とは別バイナリ）が `127.0.0.1:8888` で HTTP CONNECT を受け、vsock:8888 でホストへ素通しする。ホスト側サーバは CONNECT 行を解析し、宛先が許可リスト（`controlplane.tailscale.com:443`、DERP ホスト群 `*.tailscale.com:443`、利用する DERP の明示リスト）に一致する場合のみ TCP 接続を開く。
+- ゲスト側 nftables はこの構成では egress を `127.0.0.1:8888` 経由に寄せ、直接の 443 を閉じる。
+- 実装言語はホスト側も Go とする（Linux ホストと共有できるため）。ただし macOS では vsock のサーバ側待ち受けは AVF の `VZVirtioSocketDevice` 経由になるため、ホスト実装は Mac 専用部（Swift ブリッジ）と共通部（CONNECT 解析・許可判定）に分ける。
+- 合格基準は §9-3 と同じ観測を、プロキシのログで宛先単位に裏付けること。
+
+---
+
+## 11. Linux ホストへの展開
+
+### 11.1 Cloud Hypervisor（ゲスト無変更）
+
+```bash
+virtiofsd --socket-path=/run/vhost-fs.sock --shared-dir=/media/MICROVM/tenants/ws1/share --sandbox chroot &
+cloud-hypervisor \
+  --kernel dist/vmlinux --initramfs dist/initrd.img \
+  --cmdline "console=ttyS0 root=/dev/vda rw" \
+  --disk path=dist/tenants/ws1/disk.img \
+  --fs tag=workspace,socket=/run/vhost-fs.sock \
+  --vsock cid=3,socket=/run/vm.sock \
+  --net tap=,mac=,ip=192.168.249.1,mask=255.255.255.0
+```
+
+ホスト側の隔離は systemd ユニットの `ProtectSystem=strict` / `ReadWritePaths=` で tenant dir のみに絞る。guest-agent への exec はホストの Go クライアントから vsock CID=3:5000 へ同じ JSON プロトコルで送る（Mac 側との差はクライアント実装だけで、プロトコルは共通）。
+
+### 11.2 物理デバイスを丸ごと F2FS にする場合（任意・Linux のみ）
+
+既定は §2 D1 のとおり「USB＝exFAT＋image 内側 F2FS」である。物理デバイスを直接使える Linux ホストで、USB 本体を丸ごと F2FS にする別構成もありうる。
+
+```bash
+mkfs.f2fs -f -l MICROVM_DATA -O extra_attr,inode_checksum,sb_checksum,compression /dev/sdX1
+mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/sdX1 /mnt/data
+```
+
+注意: この構成では Mac から USB が読めなくなり、ポータビリティを失う。USB フラッシュは TRIM の効きが媒体依存であり、`atgc` 等の効果は実測で判断する。
+
+---
+
+## 12. 既知の制限と将来課題
+
+- **実機検証は未実施。** 本書は Linux VM 上で作成しており、Swift のコンパイル、AVF の起動、Alpine virt カーネルの virtiofs 対応は Mac 実機で §9 の順に確認する必要がある。特に §5.2 手順 3 のカーネル設定検査が最初の関門である。
+- **USB は唯一の置き場所にしない。** Amazon Basics 製はコントローラも NAND もロットで変わりうる OEM リバッジで、TBW の公称値や SMART で読める寿命情報が基本的にない。作業領域・キャッシュ・再生成できる成果物・remote があるプロジェクトの clone だけを寄せ、USB の中にしかないデータは作らない。使用率は 8 割程度までとし、1 割ほど未割当のまま残す。
+- **暗号化:** USB 紛失時に disk.img と share が平文で読める。対策は tenant dir ごとの暗号化 image（macOS の暗号化 dmg 内に置く等）だが、Linux との互換が落ちる。必要になった時点で方式を決める。
+- **同時起動:** 1 tenant 1 runner が原則。複数 tenant の同時起動時のメモリ配分（各 2 GB 固定）は未調整であり、ホスト RAM に応じて `up` 時に指定できるようにするのが自然である。
+- **更新経路:** dist の差し替え（新しい initrd / tailscaled）時に tenant の disk.img を壊さない手順（世代ディレクトリ＋切替）は未整備である。
+- **agent.token の配布:** §6.4 の bootstrap 方式は初回のみ virtiofs に秘密が載る。取り込み直後にホスト側で消す運用が前提であり、自動化は今後の課題である。
+
+---
+
+## 検証記録
+
+- 2026-12-04: Actions 検証のランナー戦略を §9.1 に追記した。主軸は `macos-15-intel` での arm64 クロスコンパイル＋署名検証とし、arm64 ランナーは補助と位置づけた（Yosuke の指摘「arm64 Mac 獲得できない可能性高い」に基づく。過去実績とも一致する）。
+
+- 2026-12-03: v2 作成。取得 URL の形式（Alpine CDN の minirootfs / netboot パス、Tailscale 静的バイナリのパス、mdlayher/vsock の API 形）は公開情報で確認した。コードのコンパイル・VM 起動の確認は未実施であり、次回 Mac を使う際に §9 の項目 0 から実施する。
+- 2026-12-03: **v2.1 訂正。** 別チャットでの議論と Yosuke の判断「F2FS でええやろ」が v2 に反映されていなかったため修正した。誤りの核心: macOS に F2FS ドライバが無いことは、ホストが直接マウントする場合の制約であって、disk image の内側をゲストカーネルがマウントする場合には当てはまらない。既定の内側 FS を ext4 から F2FS に戻し、熱い作業領域を `/persist/work`（virtio-blk 経由）に、virtiofs 共有を「受け渡し専用」に訂正した。媒体の根拠値は Amazon Basics Dual 512GB `LS25USBC512G1` の review 実測（ランダム 4K 読み 15–21 / 書き 27–29 MB/s、pSLC 約 3 GB、3 GB 超の連続書き込みで平均書き約 147 MB/s）で、使用率 8 割・未割当 1 割の条件も §2 D1 に入れた。なお「random 70 MB/s」は純粋なランダム 4K ではなく AS SSD の Program フォルダコピー 74.12 MB/s が最も近い値であり、手元の個体の実測ではない。

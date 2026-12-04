@@ -1,0 +1,17 @@
+(version 1)
+(deny default)
+(define dist-dir (param "DIST_DIR"))
+(define tenant-dir (param "TENANT_DIR"))
+
+(allow process-exec process-fork signal sysctl-read)
+(allow mach-lookup)
+(allow iokit-open)               ; Virtualization.framework の動作に必要
+(allow file-read*
+    (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share")
+    (subpath "/private/var/db") (literal "/") (literal "/private")
+    (literal "/tmp") (literal "/private/tmp"))
+(allow file-read* (subpath dist-dir))
+(allow file-read* file-write* (subpath tenant-dir))
+; ネットワーク: runner 自身は外へ出ない。ゲストの NAT 通信はこのプロファイルの
+; 対象ではない（VZ が仲介するため）。「DERP 以外遮断」は §8.2 で行う。
+(deny network-outbound)
