@@ -9,3 +9,6 @@ kernel-config.txt
 kernel-config-report.txt
 kernel-files.txt
 image-info.txt
+.scratch/
+.build-io/
+.build-guest/
