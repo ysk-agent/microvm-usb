@@ -695,7 +695,7 @@ mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/sd
 
 ## 12. 既知の制限と将来課題
 
-- **実機検証は未実施。** 本書は Linux VM 上で作成しており、Swift のコンパイル、AVF の起動、Alpine virt カーネルの virtiofs 対応は Mac 実機で §9 の順に確認する必要がある。特に §5.2 手順 3 のカーネル設定検査が最初の関門である。
+- **AVF 起動の実機検証は未実施。** Swift のコンパイル・署名とカーネル設定検査は 2026-12-04 に GitHub Actions で確認済みである（検証記録を参照）。残るのは AVF での VM 起動そのものと、起動後の §9 項目 1〜7 であり、Mac 実機が必要である。
 - **USB は唯一の置き場所にしない。** Amazon Basics 製はコントローラも NAND もロットで変わりうる OEM リバッジで、TBW の公称値や SMART で読める寿命情報が基本的にない。作業領域・キャッシュ・再生成できる成果物・remote があるプロジェクトの clone だけを寄せ、USB の中にしかないデータは作らない。使用率は 8 割程度までとし、1 割ほど未割当のまま残す。
 - **暗号化:** USB 紛失時に disk.img と share が平文で読める。対策は tenant dir ごとの暗号化 image（macOS の暗号化 dmg 内に置く等）だが、Linux との互換が落ちる。必要になった時点で方式を決める。
 - **同時起動:** 1 tenant 1 runner が原則。複数 tenant の同時起動時のメモリ配分（各 2 GB 固定）は未調整であり、ホスト RAM に応じて `up` 時に指定できるようにするのが自然である。
@@ -707,6 +707,13 @@ mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/sd
 ## 検証記録
 
 - 2026-12-04: Actions 検証のランナー戦略を §9.1 に追記した。主軸は `macos-15-intel` での arm64 クロスコンパイル＋署名検証とし、arm64 ランナーは補助と位置づけた（Yosuke の指摘「arm64 Mac 獲得できない可能性高い」に基づく。過去実績とも一致する）。
+- 2026-12-04: **GitHub Actions 検証を実施し、全ジョブ通過した。** 単一ファイル制約の解除（Yosuke）を受け、public repo `ysk-agent/microvm-usb` を作成し、本書のコード片を `extract.py` で実ファイル化、`.github/workflows/verify.yml`（macos-intel と guest-build の並列ジョブ）を追加した。run の経過は次のとおり。
+  - run [47318679615](https://github.com/ysk-agent/microvm-usb/actions/runs/47318679615)（失敗）: macos は Swift の `connect` 完了ハンドラが現行 SDK では単一の `Result` 引数であることによるコンパイルエラー、guest は `.sha256` 内の元ファイル名と保存名の不一致で検証失敗。guest-agent の Go ビルド（vet＋arm64 クロス）はこの時点で通過していた。
+  - run [47318926937](https://github.com/ysk-agent/microvm-usb/actions/runs/47318926937)（macos 通過／guest 失敗）: 上記 2 件を修正し macos-intel は全ステップ通過（arm64 クロスコンパイル、codesign verify＋virtualization entitlement 確認、x86_64 ネイティブの usage smoke で exit 2）。guest は netboot tarball の実構造が想定と違うため失敗——`netboot-<版>/` フォルダはなく、`boot/` 直下に `vmlinuz-virt`、`config-6.12.81-0-virt`、`initramfs-virt`（gzip cpio）、`modloop-virt`（squashfs）が並ぶ。§5.1／§5.2 と build.sh を実構造に合わせて修正した。
+  - run [47319278747](https://github.com/ysk-agent/microvm-usb/actions/runs/47319278747)（**全ジョブ通過**: macos-intel 50 秒、guest-build 1 分 38 秒）。
+  - **カーネル設定の実測（Alpine 3.21.7、kernel 6.12.81-0-virt、`boot/config-6.12.81-0-virt`）: `CONFIG_VIRTIO_FS=m`、`CONFIG_VIRTIO_VSOCKETS=m`、`CONFIG_F2FS_FS=m`。** いずれもモジュールとして存在するので、モジュール同梱が必須条件になる。モジュールは initramfs-virt から取得でき、`rootfs/lib/modules/6.12.81-0-virt` として initrd に入ったことを確認した。
+  - 成果物: vmlinux 9,626,112 bytes、SHA-256 `749eb77d8c0a887868166c220e36411400b9bed5df6443b201c96950faf0f8ac`。initrd.img 36,879,157 bytes、SHA-256 `2bb11742c2bfcd111dca27eb93dc5a7c97c27481c04f8ca47f6f68c8ce6da705`。disk.img（8 GB sparse）への `mkfs.f2fs`（圧縮オプション付き）も CI 上で成功した。
+  - これで §9 の項目 0（ビルド成立）は Actions の範囲で合格した。残るは実機のみ: AVF での VM 起動（項目 1〜7。Actions は nested virtualization 非対応のため不可）、USB 実物の I/O 実測、Tailscale の実 tailnet 参加確認。
 
 - 2026-12-03: v2 作成。取得 URL の形式（Alpine CDN の minirootfs / netboot パス、Tailscale 静的バイナリのパス、mdlayher/vsock の API 形）は公開情報で確認した。コードのコンパイル・VM 起動の確認は未実施であり、次回 Mac を使う際に §9 の項目 0 から実施する。
 - 2026-12-03: **v2.1 訂正。** 別チャットでの議論と Yosuke の判断「F2FS でええやろ」が v2 に反映されていなかったため修正した。誤りの核心: macOS に F2FS ドライバが無いことは、ホストが直接マウントする場合の制約であって、disk image の内側をゲストカーネルがマウントする場合には当てはまらない。既定の内側 FS を ext4 から F2FS に戻し、熱い作業領域を `/persist/work`（virtio-blk 経由）に、virtiofs 共有を「受け渡し専用」に訂正した。媒体の根拠値は Amazon Basics Dual 512GB `LS25USBC512G1` の review 実測（ランダム 4K 読み 15–21 / 書き 27–29 MB/s、pSLC 約 3 GB、3 GB 超の連続書き込みで平均書き約 147 MB/s）で、使用率 8 割・未割当 1 割の条件も §2 D1 に入れた。なお「random 70 MB/s」は純粋なランダム 4K ではなく AS SSD の Program フォルダコピー 74.12 MB/s が最も近い値であり、手元の個体の実測ではない。
