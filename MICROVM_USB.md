@@ -429,7 +429,7 @@ func makeConfig() throws -> VZVirtualMachineConfiguration {
 
     let boot = VZLinuxBootLoader(kernelURL: dist.appendingPathComponent("vmlinux"))
     boot.initialRamdiskURL = dist.appendingPathComponent("initrd.img")
-    boot.commandLine = "console=hvc0 root=/dev/vda rw quiet"
+    boot.commandLine = "console=hvc0 root=/dev/vda rw"
     cfg.bootLoader = boot
 
     // 永続ディスク (disk.img)
@@ -462,31 +462,65 @@ func makeConfig() throws -> VZVirtualMachineConfiguration {
     return cfg
 }
 
-// vsock exec クライアント: hello → exec の 2 往復を 1 回の実行とする
-func vsockSend(_ vm: VZVirtualMachine, _ obj: [String: Any]) throws -> [String: Any] {
-    guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { throw NSError(domain: "runner", code: 1) }
-    let sem = DispatchSemaphore(value: 0); var conn: VZVirtioSocketConnection?; var connErr: Error?
+// vsock クライアント: AVF の完了ハンドラはメインキューへ配送されるため、
+// メインスレッドを sleep やセマフォで塞ぐと connect の完了が永遠に届かない
+// （実機検証 2026-12-04 で確認したデッドロック）。そのため送受信は
+// 「メインキューで connect → グローバルキューで読み取り → メインキューで完了通知」
+// の非同期形にし、up は起動直後に dispatchMain へ入る。
+func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
+                    completion: @escaping ([String: Any]?) -> Void) {
+    guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { completion(nil); return }
     dev.connect(toPort: 5000) { result in
         switch result {
-        case .success(let c): conn = c
-        case .failure(let e): connErr = e
+        case .failure:
+            completion(nil)
+        case .success(let c):
+            let fh = FileHandle(fileDescriptor: c.fileDescriptor, closeOnDealloc: false)
+            if let data = try? JSONSerialization.data(withJSONObject: obj) { fh.write(data) }
+            DispatchQueue.global().async {
+                var resp = Data()
+                while true {
+                    let chunk = fh.availableData
+                    if chunk.isEmpty { break }
+                    resp.append(chunk)
+                    if (try? JSONSerialization.jsonObject(with: resp)) != nil { break }
+                }
+                let parsed = (try? JSONSerialization.jsonObject(with: resp)) as? [String: Any]
+                DispatchQueue.main.async { completion(parsed) }
+            }
         }
-        sem.signal()
     }
-    sem.wait(); if let e = connErr { throw e }
-    guard let c = conn else { throw NSError(domain: "runner", code: 2) }
-    let data = try JSONSerialization.data(withJSONObject: obj)
-    // VZVirtioSocketConnection はファイルディスクリプタ経由で読み書きする
-    let fh = FileHandle(fileDescriptor: c.fileDescriptor, closeOnDealloc: false)
-    fh.write(data)
-    var resp = Data(); let deadline = Date().addingTimeInterval(320)
-    while Date() < deadline {
-        let chunk = fh.availableData
-        if chunk.isEmpty { break }
-        resp.append(chunk)
-        if (try? JSONSerialization.jsonObject(with: resp)) != nil { break }
+}
+
+// stdin ドライバ: 1 行 = 1 コマンド。応答は stdout へ JSON 1 行で返す。
+// 特殊行: __ping__ / __down__。処理はメインキューで直列化する。
+func startStdinDriver(_ vm: VZVirtualMachine) {
+    Thread.detachNewThread {
+        let sem = DispatchSemaphore(value: 0)
+        while let line = readLine() {
+            let cmdline = line.trimmingCharacters(in: .whitespaces)
+            if cmdline.isEmpty { continue }
+            DispatchQueue.main.async {
+                if cmdline == "__down__" {
+                    vm.stop { _ in exit(0) }
+                    Thread.sleep(forTimeInterval: 3); exit(0)
+                }
+                let req: [String: Any] = cmdline == "__ping__"
+                    ? ["type": "ping"]
+                    : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
+                vsockSendAsync(vm, req) { r in
+                    if let r = r, let out = try? JSONSerialization.data(withJSONObject: r) {
+                        FileHandle.standardOutput.write(out)
+                        FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+                    } else {
+                        fputs("exec error: no response\n", stderr)
+                    }
+                    sem.signal()
+                }
+            }
+            sem.wait()
+        }
     }
-    return (try? JSONSerialization.jsonObject(with: resp)) as? [String: Any] ?? [:]
 }
 
 let runner = Runner()
@@ -494,46 +528,28 @@ switch cmd {
 case "up":
     let vm = VZVirtualMachine(configuration: try makeConfig())
     runner.vm = vm; vm.delegate = runner
-    vm.start { r in if case .failure(let e) = r { fputs("start failed: \(e)\n", stderr); exit(1) } }
-    // 起動完了は ping で判定する（固定 sleep は使わない）
     let token = (try? String(contentsOf: tenantDir.appendingPathComponent("agent.token")))?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    var ready = false
-    for _ in 0..<120 {
-        Thread.sleep(forTimeInterval: 1)
-        if let r = try? vsockSend(vm, ["type": "hello", "token": token]), (r["ok"] as? Bool) == true {
-            print("guest-agent ready"); ready = true; break
-        }
-    }
-    if !ready { fputs("guest-agent did not become ready\n", stderr); exit(1) }
-    // stdin ドライバ: exec は AVF の制約で up と同一プロセス内でしか行えないため、
-    // up の標準入力を制御面とする。1 行 = 1 コマンドとして vsock exec へ送り、
-    // 応答 JSON を 1 行で標準出力へ返す。特殊行: __ping__ / __down__。
-    // stdin が EOF になっても VM は dispatchMain で保持し続ける。
-    Thread.detachNewThread {
-        while let line = readLine() {
-            let cmdline = line.trimmingCharacters(in: .whitespaces)
-            if cmdline.isEmpty { continue }
-            if cmdline == "__down__" {
-                vm.stop { _ in exit(0) }
-                Thread.sleep(forTimeInterval: 3); exit(0)
-            }
-            let req: [String: Any] = cmdline == "__ping__"
-                ? ["type": "ping"]
-                : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
-            do {
-                let r = try vsockSend(vm, req)
-                let out = try JSONSerialization.data(withJSONObject: r)
-                FileHandle.standardOutput.write(out)
-                FileHandle.standardOutput.write("\n".data(using: .utf8)!)
-            } catch {
-                fputs("exec error: \(error)\n", stderr)
+    vm.start { r in
+        if case .failure(let e) = r { fputs("start failed: \(e)\n", stderr); exit(1) }
+        // 起動完了は hello の応答で判定する（固定 sleep は使わない）。
+        // ポーリングはメインキュー上の asyncAfter で回す。
+        func attempt(_ n: Int) {
+            if n >= 120 { fputs("guest-agent did not become ready\n", stderr); exit(1) }
+            vsockSendAsync(vm, ["type": "hello", "token": token]) { resp in
+                if (resp?["ok"] as? Bool) == true {
+                    print("guest-agent ready")
+                    startStdinDriver(vm)
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { attempt(n + 1) }
+                }
             }
         }
+        attempt(0)
     }
     dispatchMain()
 case "exec":
-    fputs("exec は up 中の別プロセスではなく、up と同一プロセス内で使うのが AVF の制約です。次節の運用注記を参照してください。\n", stderr); exit(2)
+    fputs("exec は up 中の同一プロセスの stdin ドライバ経由で行う（AVF の制約）。\n", stderr); exit(2)
 default:
     fputs("unknown command: \(cmd)\n", stderr); exit(2)
 }
