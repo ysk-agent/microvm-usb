@@ -645,6 +645,10 @@ done
 # block デバイスの出現待ち（固定 sleep ではなく存在確認で待つ）
 for i in $(seq 1 50); do [ -b /dev/vda ] && break; sleep 0.2; done
 
+# ネットワーク: NAT から DHCP でアドレスと DNS を取る（lo だけでは egress が成立しない）
+ip link set eth0 up 2>/dev/null
+udhcpc -i eth0 -n -q -t 5 2>/dev/null
+
 # 永続ディスク (F2FS): フォーマットは build.sh 側の責務。ここではマウントのみ行い、
 # 未フォーマットなら失敗させる（黙って別 FS を作らない）
 mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/vda /persist
