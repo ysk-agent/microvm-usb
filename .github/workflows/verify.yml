@@ -219,14 +219,24 @@ jobs:
           python3 - <<'PYEOF'
           import io, tarfile, urllib.request, zlib
           base = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/"
-          index = urllib.request.urlopen(base + "APKINDEX.tar.gz").read()
-          d = zlib.decompressobj(31)
-          raw = d.decompress(index)
-          while d.unused_data:
+          # APKINDEX.tar.gz is itself apk-style: concatenated gzip streams,
+          # the first being only the signature. Find the stream whose tar
+          # actually contains APKINDEX.
+          raw = urllib.request.urlopen(base + "APKINDEX.tar.gz").read()
+          idx = None
+          rest = raw
+          while rest:
               d = zlib.decompressobj(31)
-              raw += d.decompress(d.unused_data)
-          tf = tarfile.open(fileobj=io.BytesIO(raw))
-          idx = tf.extractfile("APKINDEX").read().decode()
+              chunk = d.decompress(rest)
+              rest = d.unused_data
+              try:
+                  tf = tarfile.open(fileobj=io.BytesIO(chunk))
+              except tarfile.TarError:
+                  continue
+              if "APKINDEX" in tf.getnames():
+                  idx = tf.extractfile("APKINDEX").read().decode()
+                  break
+          assert idx is not None, "APKINDEX not found in any stream"
           pkgs = {}
           cur = {}
           for line in idx.splitlines():

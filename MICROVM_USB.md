@@ -240,9 +240,18 @@ def streams(data):
         out.append(d.decompress(data))
         data = d.unused_data
     return out
-idx = b"".join(streams(urllib.request.urlopen(base + "APKINDEX.tar.gz").read()))
-tf = tarfile.open(fileobj=io.BytesIO(idx))
-index = tf.extractfile("APKINDEX").read().decode()
+# APKINDEX.tar.gz 自体も連結 gzip で、最初の stream は署名のみ。
+# APKINDEX を含む stream を探す
+index = None
+for chunk in streams(urllib.request.urlopen(base + "APKINDEX.tar.gz").read()):
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(chunk))
+    except tarfile.TarError:
+        continue
+    if "APKINDEX" in tf.getnames():
+        index = tf.extractfile("APKINDEX").read().decode()
+        break
+assert index is not None, "APKINDEX not found in any stream"
 pkgs, cur = {}, {}
 for line in index.splitlines():
     if not line.strip():
