@@ -154,27 +154,39 @@ log "- small files present after write phase: $SMALL_COUNT (expected 10000)"
 # 4b: one large file (384 MiB random)
 dd if=/dev/urandom of="$MNT/large.bin" bs=1M count=384 conv=fsync status=none
 ls -la "$MNT/large.bin" >>"$REPORT" 2>&1 || log "- WARNING: large.bin missing after dd"
-# 4c: compressible file with the F2FS compression flag set before writing
+# 4c: compressible files. Two variants (run 47331839530 showed the
+# file-level +c flag registers a compressed inode but produced zero
+# compressed blocks on the runner kernel, so also try the documented
+# directory-inheritance route):
+#   A) +c on the file before writing
+#   B) +c on the parent directory, file created afterwards (inherits flag)
 mkdir -p "$MNT/comp"
 touch "$MNT/comp/data.txt"
 CHATTR_OK=0
 if chattr +c "$MNT/comp/data.txt" 2>f2fs-report/chattr.err; then
   FLAG=$(lsattr "$MNT/comp/data.txt" | awk '{print $1}')
-  log "- lsattr after chattr +c: $FLAG"
+  log "- lsattr after chattr +c (file): $FLAG"
   case "$FLAG" in *c*) CHATTR_OK=1;; esac
 else
-  log "- chattr +c failed: $(cat f2fs-report/chattr.err)"
+  log "- chattr +c (file) failed: $(cat f2fs-report/chattr.err)"
+fi
+mkdir -p "$MNT/compdir"
+if chattr +c "$MNT/compdir" 2>>f2fs-report/chattr.err; then
+  log "- lsattr of compdir: $(lsattr -d "$MNT/compdir" | awk '{print $1}')"
 fi
 python3 - "$MNT" <<'PY'
 import os, sys
-path = os.path.join(sys.argv[1], "comp", "data.txt")
 block = (b"The quick brown fox jumps over the lazy dog. " * 1024)  # ~46KB
-with open(path, "wb") as f:
-    written = 0
-    while written < 256 * 1024 * 1024:
-        f.write(block); written += len(block)
-print("compressible file written: 256 MiB apparent")
+for rel, size in (("comp/data.txt", 256 * 1024 * 1024), ("compdir/data.txt", 256 * 1024 * 1024)):
+    path = os.path.join(sys.argv[1], rel)
+    with open(path, "wb") as f:
+        written = 0
+        while written < size:
+            f.write(block); written += len(block)
+    print(f"compressible file written: {rel} {size} bytes apparent")
 PY
+log "- lsattr comp/data.txt after write: $(lsattr "$MNT/comp/data.txt" 2>/dev/null | awk '{print $1}')"
+log "- lsattr compdir/data.txt after write: $(lsattr "$MNT/compdir/data.txt" 2>/dev/null | awk '{print $1}')"
 DEVNAME=$(basename "$LOOP")
 compr_stats() {
   for k in compr_written_block compr_saved_block compr_new_inode; do
@@ -183,16 +195,26 @@ compr_stats() {
   done
 }
 COMP_STATS_BEFORE=$(compr_stats | tr '\n' ' ')
-log "- compression stats after write+sync: $COMP_STATS_BEFORE"
+log "- compression stats after write (pre-sync): $COMP_STATS_BEFORE"
 sync
+COMP_STATS_AFTER=$(compr_stats | tr '\n' ' ')
+log "- compression stats after sync: $COMP_STATS_AFTER"
+if command -v f2fs_io >/dev/null 2>&1; then
+  log "- f2fs_io get_cblocks comp/data.txt: $(f2fs_io get_cblocks "$MNT/comp/data.txt" 2>&1)"
+  log "- f2fs_io get_cblocks compdir/data.txt: $(f2fs_io get_cblocks "$MNT/compdir/data.txt" 2>&1)"
+fi
 sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
 # manifest over small files + large file (taken before unmount)
 (cd "$MNT/small" && find . -type f -exec sha256sum {} + | sort -k2) > f2fs-report/manifest-small.txt
 sha256sum "$MNT/large.bin" | sed "s|$MNT/||" > f2fs-report/manifest-large.txt
-S_OUT=$(stat --printf='%s %b %B' "$MNT/comp/data.txt" 2>/dev/null || echo "0 0 512")
-read -r COMP_APPARENT COMP_BLOCKS COMP_BSIZE <<< "$S_OUT"
-COMP_ALLOC=$(( COMP_BLOCKS * COMP_BSIZE ))
-log "- compressible file: apparent=$COMP_APPARENT bytes, allocated=$COMP_ALLOC bytes"
+alloc_of() { # alloc_of <file> -> "apparent allocated"
+  local s; s=$(stat --printf='%s %b %B' "$1" 2>/dev/null || echo "0 0 512")
+  local a b bs; read -r a b bs <<< "$s"; echo "$a $(( b * bs ))"
+}
+read -r COMP_APPARENT COMP_ALLOC <<< "$(alloc_of "$MNT/comp/data.txt")"
+read -r COMP2_APPARENT COMP2_ALLOC <<< "$(alloc_of "$MNT/compdir/data.txt")"
+log "- compressible A (file +c): apparent=$COMP_APPARENT allocated_pre_unmount=$COMP_ALLOC"
+log "- compressible B (dir +c inherit): apparent=$COMP2_APPARENT allocated_pre_unmount=$COMP2_ALLOC"
 sudo umount "$MNT"
 # remount with the same mode that worked before
 case "$MOUNT_MODE" in
@@ -212,14 +234,20 @@ if (cd "$MNT" && sha256sum -c "$REPO_PWD/f2fs-report/manifest-large.txt" >/dev/n
 else
   record "4b-large-file 384MiB sha256 after remount" "FAIL" "hash mismatch"
 fi
+# Compression verdict uses POST-REMOUNT allocation (on-disk truth).
+read -r RCOMP_APPARENT RCOMP_ALLOC <<< "$(alloc_of "$MNT/comp/data.txt")"
+read -r RCOMP2_APPARENT RCOMP2_ALLOC <<< "$(alloc_of "$MNT/compdir/data.txt")"
+log "- compressible A post-remount: apparent=$RCOMP_APPARENT allocated=$RCOMP_ALLOC"
+log "- compressible B post-remount: apparent=$RCOMP2_APPARENT allocated=$RCOMP2_ALLOC"
 if [ "$CHATTR_OK" = "1" ]; then
-  if [ "$COMP_APPARENT" -gt 0 ] && [ "$COMP_ALLOC" -lt $((COMP_APPARENT / 2)) ]; then
-    record "4c-compression effective" "PASS" "apparent $COMP_APPARENT B vs allocated $COMP_ALLOC B (<50%); stats before unmount: $COMP_STATS_BEFORE"
+  if { [ "$RCOMP_APPARENT" -gt 0 ] && [ "$RCOMP_ALLOC" -lt $((RCOMP_APPARENT / 2)) ]; } || \
+     { [ "$RCOMP2_APPARENT" -gt 0 ] && [ "$RCOMP2_ALLOC" -lt $((RCOMP2_APPARENT / 2)) ]; }; then
+    record "4c-compression effective" "PASS" "post-remount allocation: A=$RCOMP_ALLOC/$RCOMP_APPARENT B, B=$RCOMP2_ALLOC/$RCOMP2_APPARENT B (one variant <50%); stats after sync: $COMP_STATS_AFTER"
   else
-    record "4c-compression effective" "FAIL" "apparent $COMP_APPARENT B vs allocated $COMP_ALLOC B (expected <50% with +c flag)"
+    record "4c-compression effective" "FAIL" "post-remount allocation: A=$RCOMP_ALLOC/$RCOMP_APPARENT B, B=$RCOMP2_ALLOC/$RCOMP2_APPARENT B (both >=50% despite +c flag); stats after sync: $COMP_STATS_AFTER"
   fi
 else
-  record "4c-compression effective" "NOT_SUPPORTED" "could not set compression flag (+c) on this kernel/tools; allocated was $COMP_ALLOC of $COMP_APPARENT B"
+  record "4c-compression effective" "NOT_SUPPORTED" "could not set compression flag (+c) on this kernel/tools"
 fi
 
 # ---------- 5. Fill to ~80% + churn, then fsck ----------
@@ -241,15 +269,24 @@ log "- fill done: files=$N used=$USED (${PCT}%)"
 CHURN_FAIL=0
 END=$(( $(date +%s) + 90 ))
 ITER=0
+# Rotating churn: delete one fill slot, write a temp file, delete it,
+# refill the slot every other round. Total usage stays near 80% instead
+# of accumulating files until ENOSPC (round 2, run 47331839530, spun
+# thousands of failing iterations after filling the volume).
 while [ "$(date +%s)" -lt "$END" ]; do
   ITER=$((ITER+1))
-  VICTIM=$(( ITER % N ))
+  VICTIM=$(( (ITER-1) % N ))
   rm -f "$MNT/fill/fill-$VICTIM.dat"
-  dd if=/dev/zero of="$MNT/fill/churn-$ITER.dat" bs=1M count=128 conv=fsync status=none || CHURN_FAIL=1
+  dd if=/dev/zero of="$MNT/fill/churn-cur.dat" bs=1M count=128 conv=fsync status=none || CHURN_FAIL=1
+  rm -f "$MNT/fill/churn-cur.dat"
+  if [ $((ITER % 2)) -eq 0 ]; then
+    dd if=/dev/zero of="$MNT/fill/fill-$VICTIM.dat" bs=1M count=256 conv=fsync status=none || CHURN_FAIL=1
+  fi
   mkdir -p "$MNT/churn"
   for j in $(seq 1 100); do echo "churn $ITER $j" > "$MNT/churn/f$j.txt"; done
   rm -rf "$MNT/churn"
   touch "$MNT/.probe" || CHURN_FAIL=1
+  [ "$CHURN_FAIL" = "1" ] && break
 done
 sync
 log "- churn done: iterations=$ITER over 90s"

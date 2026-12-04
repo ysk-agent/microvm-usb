@@ -19,6 +19,7 @@ mount -t virtiofs workspace /workspace
 AGENT_TOKEN_FILE=/persist/agent.token /usr/local/bin/guest-agent &
 
 # Tailscale は状態を永続ディスク内に置く（virtiofs には置かない。§0 #7）
+# NOTE: tailscaled は後段フェーズ・任意（2026-12-04 決定）。先行フェーズの成立条件には含めない
 /usr/local/bin/tailscaled --tun=userspace-networking \
   --state=/persist/tailscale/tailscaled.state \
   --socket=/var/run/tailscale/tailscaled.sock >/tmp/tailscaled.log 2>&1 &

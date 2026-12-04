@@ -529,6 +529,7 @@ mount -t virtiofs workspace /workspace
 AGENT_TOKEN_FILE=/persist/agent.token /usr/local/bin/guest-agent &
 
 # Tailscale は状態を永続ディスク内に置く（virtiofs には置かない。§0 #7）
+# NOTE: tailscaled は後段フェーズ・任意（2026-12-04 決定）。先行フェーズの成立条件には含めない
 /usr/local/bin/tailscaled --tun=userspace-networking \
   --state=/persist/tailscale/tailscaled.state \
   --socket=/var/run/tailscale/tailscaled.sock >/tmp/tailscaled.log 2>&1 &
@@ -537,6 +538,8 @@ exec /bin/sh
 ```
 
 初回起動時のみ、ホスト側で disk.img 内に `agent.token` を用意する必要がある。F2FS image へ Mac から直接書く手段はないため、ゲスト初回起動時に virtiofs 経由で一度だけ取り込む方式とする: `/init` に「`/persist/agent.token` が無く `/workspace/.bootstrap/agent.token` があれば取り込む」という分岐を足し、取り込み後にホスト側で `.bootstrap` を消す。
+
+注記（2026-12-04）: `/init` には tailscaled の起動が含まれているが、tailscaled / Tailscale 参加は同日の決定で**後段フェーズへ降格**した。実装は残してあるが任意・後段の扱いとし、先行フェーズ（AVF 起動＋F2FS 作業領域＋virtiofs 受け渡し＋vsock 制御）の成立条件には含めない。tailscaled が起動しない・参加しないことは先行フェーズの失敗とはみなさない。
 
 ---
 
@@ -629,6 +632,8 @@ table inet egress {
 
 ## 9. 検証表（合格基準を現実化したもの）
 
+> **フェーズの優先順位（2026-12-04 決定、Yosuke）:** 先行フェーズの成立条件は「AVF 起動＋F2FS 作業領域（`/persist/work`）＋virtiofs 受け渡し＋vsock 制御」までとする。**tailscaled / Tailscale 参加は後段フェーズへ降格する**（「tailscaledは後回しでもいいや」）。項目 5 は後段フェーズの項目として残すが、先行フェーズの合否には含めない。
+
 | # | 項目 | 操作 | 合格基準 |
 |---|---|---|---|
 | 0 | ビルド成立 | Mac で `./build.sh` | `avf-runner` が署名付きで生成され、`file dist/vmlinux` と initrd の SHA-256 を記録できる。Swift が通らない場合は本書 §6.2 を直す |
@@ -636,7 +641,7 @@ table inet egress {
 | 2 | 永続化 | ファイルを `/persist` に作り再起動 | 再起動後に残っている。`/tmp` に作ったものは消えている（tmpfs の確認） |
 | 3 | 出口制限 | ゲストから (a) 外部の HTTPS、(b) LAN 内機器の 443、(c) 169.254.169.254 へ接続試行 | (a) 成功、(b)(c) 失敗。DNS がゲートウェイ経由で引けることも併せて確認 |
 | 4 | 共有外の不可視性 | ゲストからホストのホーム相当パスを探す | 共有は `/workspace` のみで、ホスト FS への他の経路が存在しない。`/workspace` 内に作った symlink（ホスト側パス文字列）はゲスト内で解決され、ホスト実ファイルには到達しないことを `readlink` と中身で確認 |
-| 5 | Tailscale | 初回 `tailscale up`（authkey は対話入力。手順書にキーを書かない）→ 再起動 | 再起動後に `tailscale status` がログイン済みを返し、状態が `/persist/tailscale` 由来であることを確認。`tailscale netcheck` で DERP 到達性を記録 |
+| 5 | Tailscale **【後段フェーズ】** | 初回 `tailscale up`（authkey は対話入力。手順書にキーを書かない）→ 再起動 | 再起動後に `tailscale status` がログイン済みを返し、状態が `/persist/tailscale` 由来であることを確認。`tailscale netcheck` で DERP 到達性を記録。**2026-12-04 の決定で後段フェーズへ降格済みであり、先行フェーズの成立条件には含めない（下記フェーズ注記を参照）** |
 | 6 | 制御面の認証 | トークン無し／誤トークンで hello | いずれも exec が拒否される。正トークンでは終了コードと stdout/stderr が分離して返る |
 | 7 | I/O の体感 | `/tmp` と `/workspace` と `/persist` で同じビルド作業 | 3 者の所要時間を記録する。USB の実効速度は媒体とバスで決まるため「内蔵 SSD 並み」とは書かず、実測値だけを残す |
 
