@@ -536,7 +536,8 @@ func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
     guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { completion(nil); return }
     dev.connect(toPort: 5000) { result in
         switch result {
-        case .failure:
+        case .failure(let e):
+            fputs("vsock connect failed: \(e)\n", stderr)
             completion(nil)
         case .success(let c):
             // 読み取りは POSIX read/poll で行う。FileHandle.availableData は、
@@ -545,7 +546,8 @@ func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
             // 読み取り完了までクロージャで保持する。
             let fd = c.fileDescriptor
             if let data = try? JSONSerialization.data(withJSONObject: obj) {
-                _ = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+                let w = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+                fputs("vsock fd=\(fd) wrote \(w)/\(data.count) errno=\(errno)\n", stderr)
             }
             DispatchQueue.global().async {
                 _ = c // retain the connection until the read finishes
@@ -556,6 +558,7 @@ func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
                     var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                     if poll(&pfd, 1, 200) > 0 {
                         let n = read(fd, &buf, buf.count)
+                        fputs("vsock poll revents=\(pfd.revents) read=\(n) errno=\(errno)\n", stderr)
                         if n <= 0 { break }
                         resp.append(contentsOf: buf[0..<n])
                         if (try? JSONSerialization.jsonObject(with: resp)) != nil { break }
@@ -572,29 +575,47 @@ func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
 // 特殊行: __ping__ / __down__。処理はメインキューで直列化する。
 func startStdinDriver(_ vm: VZVirtualMachine) {
     Thread.detachNewThread {
+        // stdin は POSIX read で読む。Swift readLine() は FIFO の writer が
+        // 一瞬でも全て閉じると EOF を返して制御スレッドごと終わってしまう
+        // （2026-12-04 実機で確認: hello 成功後にコマンドが一切届かなかった）。
+        // read() なら EOF は「今は writer がいない」という意味に過ぎず、
+        // 次の writer を待ち続けられる。
         let sem = DispatchSemaphore(value: 0)
-        while let line = readLine() {
-            let cmdline = line.trimmingCharacters(in: .whitespaces)
-            if cmdline.isEmpty { continue }
-            DispatchQueue.main.async {
-                if cmdline == "__down__" {
-                    vm.stop { _ in exit(0) }
-                    Thread.sleep(forTimeInterval: 3); exit(0)
-                }
-                let req: [String: Any] = cmdline == "__ping__"
-                    ? ["type": "ping"]
-                    : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
-                vsockSendAsync(vm, req, timeout: 330) { r in
-                    if let r = r, let out = try? JSONSerialization.data(withJSONObject: r) {
-                        FileHandle.standardOutput.write(out)
-                        FileHandle.standardOutput.write("\n".data(using: .utf8)!)
-                    } else {
-                        fputs("exec error: no response\n", stderr)
-                    }
-                    sem.signal()
-                }
+        var pending = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(STDIN_FILENO, &buf, buf.count)
+            if n <= 0 {
+                Thread.sleep(forTimeInterval: 0.2)
+                continue
             }
-            sem.wait()
+            pending.append(contentsOf: buf[0..<n])
+            while let nl = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                let lineData = pending.subdata(in: 0..<nl)
+                pending.removeSubrange(0...nl)
+                guard let line = String(data: lineData, encoding: .utf8) else { continue }
+                let cmdline = line.trimmingCharacters(in: .whitespaces)
+                if cmdline.isEmpty { continue }
+                DispatchQueue.main.async {
+                    if cmdline == "__down__" {
+                        vm.stop { _ in exit(0) }
+                        Thread.sleep(forTimeInterval: 3); exit(0)
+                    }
+                    let req: [String: Any] = cmdline == "__ping__"
+                        ? ["type": "ping"]
+                        : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
+                    vsockSendAsync(vm, req, timeout: 330) { r in
+                        if let r = r, let out = try? JSONSerialization.data(withJSONObject: r) {
+                            FileHandle.standardOutput.write(out)
+                            FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+                        } else {
+                            fputs("exec error: no response\n", stderr)
+                        }
+                        sem.signal()
+                    }
+                }
+                sem.wait()
+            }
         }
     }
 }
@@ -615,7 +636,7 @@ case "up":
             vsockSendAsync(vm, ["type": "hello", "token": token], timeout: 3) { resp in
                 if n % 10 == 0 { fputs("hello attempt \(n): resp=\(String(describing: resp))\n", stderr) }
                 if (resp?["ok"] as? Bool) == true {
-                    print("guest-agent ready")
+                    FileHandle.standardOutput.write("guest-agent ready\n".data(using: .utf8)!)
                     startStdinDriver(vm)
                 } else {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { attempt(n + 1) }
