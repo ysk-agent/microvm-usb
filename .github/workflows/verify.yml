@@ -112,6 +112,31 @@ jobs:
           # initramfs-virt, modloop-virt
           cp ".build/netboot-extract/boot/vmlinuz-virt" dist-vmlinux
           file dist-vmlinux
+          # Alpine ships the aarch64 kernel as EFI zboot (gzip-compressed
+          # payload). VZLinuxBootLoader rejects it: on a real Mac the VM
+          # start fails with VZErrorDomain Code=1 (verified 2026-12-04).
+          # Extract the uncompressed arm64 Image and ship that as vmlinux.
+          python3 - <<'PYEOF'
+          import zlib
+          data = open("dist-vmlinux", "rb").read()
+          i = data.find(b"\x1f\x8b")
+          done = False
+          while i >= 0:
+              try:
+                  d = zlib.decompressobj(31)
+                  out = d.decompress(data[i:])
+              except zlib.error:
+                  i = data.find(b"\x1f\x8b", i + 1)
+                  continue
+              if out[:2] == b"MZ" and out[0x38:0x3C] == b"ARM\x64":
+                  open("dist-vmlinux", "wb").write(out)
+                  print(f"zboot payload at offset {i}: decompressed to {len(out)} bytes")
+                  done = True
+                  break
+              i = data.find(b"\x1f\x8b", i + 1)
+          print("kernel decompressed" if done else "no zboot payload found; kernel unchanged")
+          PYEOF
+          file dist-vmlinux
           {
             echo "## Kernel config findings"
             echo "### config candidates in tarball:"
@@ -185,6 +210,46 @@ jobs:
           # Tailscale static binaries
           curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C .build
           cp ".build/tailscale_${TS_VER}_arm64/tailscale" ".build/tailscale_${TS_VER}_arm64/tailscaled" .build/rootfs/usr/local/bin/
+          # nftables for the guest egress rules: the Alpine minirootfs has no
+          # nft binary (found on real hardware, 2026-12-04: "/init: nft: not
+          # found", egress rules never applied). Install the nftables package
+          # closure into the rootfs by extracting the data stream of each
+          # aarch64 .apk (an .apk is concatenated gzip streams; the last one
+          # is the data tar).
+          python3 - <<'PYEOF'
+          import io, tarfile, urllib.request, zlib
+          base = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/"
+          index = urllib.request.urlopen(base + "APKINDEX.tar.gz").read()
+          d = zlib.decompressobj(31)
+          raw = d.decompress(index)
+          while d.unused_data:
+              d = zlib.decompressobj(31)
+              raw += d.decompress(d.unused_data)
+          tf = tarfile.open(fileobj=io.BytesIO(raw))
+          idx = tf.extractfile("APKINDEX").read().decode()
+          pkgs = {}
+          cur = {}
+          for line in idx.splitlines():
+              if not line.strip():
+                  if cur.get("P"): pkgs[cur["P"]] = cur
+                  cur = {}
+                  continue
+              k, _, v = line.partition(":")
+              cur[k] = v
+          want = ["nftables", "libmnl", "libnftnl", "gmp", "jansson", "readline", "libncursesw"]
+          for name in want:
+              fn = f"{name}-{pkgs[name]['V']}.apk"
+              data = urllib.request.urlopen(base + fn).read()
+              members = []
+              rest = data
+              while rest:
+                  dd = zlib.decompressobj(31)
+                  members.append(dd.decompress(rest))
+                  rest = dd.unused_data
+              tarfile.open(fileobj=io.BytesIO(members[-1])).extractall(".build/rootfs")
+              print("installed into rootfs:", fn)
+          PYEOF
+          ls -la .build/rootfs/usr/sbin/nft
           # guest files
           cp guest/init .build/rootfs/init
           cp guest/nft.conf .build/rootfs/etc/nft.conf

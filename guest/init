@@ -5,6 +5,18 @@ mkdir -p /dev/pts /tmp /workspace /persist /var/run/tailscale
 mount -t devpts devpts /dev/pts; mount -t tmpfs tmpfs /tmp
 ip link set lo up
 
+# モジュール load: Alpine virt カーネルでは virtio / F2FS / vsock / nftables が
+# =m のため、init が明示的に load しないと /dev/vda 自体が現れない
+# （2026-12-04 Mac 実機の初回起動で確認。load 前は mount /dev/vda が
+# "No such file or directory" で失敗した）
+for m in virtio virtio_ring virtio_mmio virtio_pci virtio_blk virtio_net \
+         virtio_console virtiofs f2fs vsock vmw_vsock_virtio_transport \
+         nf_tables nft_ct nft_nat; do
+  modprobe $m 2>/dev/null
+done
+# block デバイスの出現待ち（固定 sleep ではなく存在確認で待つ）
+for i in $(seq 1 50); do [ -b /dev/vda ] && break; sleep 0.2; done
+
 # 永続ディスク (F2FS): フォーマットは build.sh 側の責務。ここではマウントのみ行い、
 # 未フォーマットなら失敗させる（黙って別 FS を作らない）
 mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/vda /persist

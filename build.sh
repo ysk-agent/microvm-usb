@@ -33,6 +33,29 @@ cp "$BASE_DIR/runner/runner.sb" "$DIST/runner.sb"
 fetch "$CDN/alpine-netboot-${ALPINE_VER}-${ARCH}.tar.gz" "$WORK/netboot.tar.gz"
 tar -xzf "$WORK/netboot.tar.gz" -C "$WORK"
 cp "$WORK/boot/vmlinuz-virt" "$DIST/vmlinux"
+# Alpine の aarch64 カーネルは EFI zboot（gzip 圧縮ペイロード）形式であり、
+# VZLinuxBootLoader は受け付けない（2026-12-04 Mac 実機で VZErrorDomain Code=1 を確認）。
+# 非圧縮の arm64 Image を取り出して dist/vmlinux とする（CI の guest-build と同じ処理）
+if command -v python3 >/dev/null 2>&1; then
+  python3 - "$DIST/vmlinux" <<'PYEOF' || echo "WARN: kernel decompress failed"
+import sys, zlib
+path = sys.argv[1]
+data = open(path, "rb").read()
+i = data.find(b"\x1f\x8b")
+while i >= 0:
+    try:
+        d = zlib.decompressobj(31)
+        out = d.decompress(data[i:])
+    except zlib.error:
+        i = data.find(b"\x1f\x8b", i + 1)
+        continue
+    if out[:2] == b"MZ" and out[0x38:0x3C] == b"ARM\x64":
+        open(path, "wb").write(out)
+        print(f"zboot payload at offset {i}: decompressed to {len(out)} bytes")
+        break
+    i = data.find(b"\x1f\x8b", i + 1)
+PYEOF
+fi
 # カーネル設定の事前検査: 実構造は boot/config-<kver>-virt
 # （tarball 内に netboot-<ver>/ フォルダは無い。Actions run 47318926937 で確認）
 grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=' "$WORK"/boot/config-*-virt || \
@@ -55,6 +78,37 @@ fi
 curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C "$WORK"
 cp "$WORK/tailscale_${TS_VER}_arm64/tailscale" "$WORK/tailscale_${TS_VER}_arm64/tailscaled" \
    "$WORK/rootfs/usr/local/bin/"
+# nftables を rootfs へ同梱する（minirootfs には nft が無く、出口制御が適用できない。
+# 2026-12-04 実機で確認）。aarch64 の .apk は gzip stream の連結で、最後の stream が
+# data tar であるため、それだけを展開して入れる（CI の guest-build と同じ方式）
+if command -v python3 >/dev/null 2>&1; then
+  ROOTFS="$WORK/rootfs" python3 - <<'PYEOF' || echo "WARN: nftables install failed"
+import io, os, tarfile, urllib.request, zlib
+base = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/"
+def streams(data):
+    out = []
+    while data:
+        d = zlib.decompressobj(31)
+        out.append(d.decompress(data))
+        data = d.unused_data
+    return out
+idx = b"".join(streams(urllib.request.urlopen(base + "APKINDEX.tar.gz").read()))
+tf = tarfile.open(fileobj=io.BytesIO(idx))
+index = tf.extractfile("APKINDEX").read().decode()
+pkgs, cur = {}, {}
+for line in index.splitlines():
+    if not line.strip():
+        if cur.get("P"): pkgs[cur["P"]] = cur
+        cur = {}
+        continue
+    k, _, v = line.partition(":"); cur[k] = v
+for name in ["nftables", "libmnl", "libnftnl", "gmp", "jansson", "readline", "libncursesw"]:
+    fn = f"{name}-{pkgs[name]['V']}.apk"
+    data = urllib.request.urlopen(base + fn).read()
+    tarfile.open(fileobj=io.BytesIO(streams(data)[-1])).extractall(os.environ["ROOTFS"])
+    print("installed into rootfs:", fn)
+PYEOF
+fi
 cp "$BASE_DIR/guest/init" "$WORK/rootfs/init"; chmod +x "$WORK/rootfs/init" "$WORK/rootfs/usr/local/bin/"*
 
 # 5. initrd 生成と tenant 初期化
