@@ -70,5 +70,8 @@ if [ ! -f "$DIST/tenants/ws1/disk.img" ]; then
     echo "WARN: mkfs.f2fs not found; disk.img is unformatted (see §6.4)"
   fi
   head -c 32 /dev/urandom | base64 > "$DIST/tenants/ws1/agent.token"; chmod 600 "$DIST/tenants/ws1/agent.token"
+  # 初回ブートストラップ用に同じ token を共有側へ置く（/init が取り込み後に消す。§6.4）
+  mkdir -p "$DIST/tenants/ws1/share/.bootstrap"
+  cp "$DIST/tenants/ws1/agent.token" "$DIST/tenants/ws1/share/.bootstrap/agent.token"
 fi
 echo "Done: $DIST"

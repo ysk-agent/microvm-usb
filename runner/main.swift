@@ -99,13 +99,37 @@ case "up":
     // 起動完了は ping で判定する（固定 sleep は使わない）
     let token = (try? String(contentsOf: tenantDir.appendingPathComponent("agent.token")))?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    for _ in 0..<60 {
+    var ready = false
+    for _ in 0..<120 {
         Thread.sleep(forTimeInterval: 1)
-        if let dev = vm.socketDevices.first as? VZVirtioSocketDevice {
-            _ = dev // 接続試行は vsockSend 側で行う。ここでは到達可能な時点まで待つだけとする
-        }
         if let r = try? vsockSend(vm, ["type": "hello", "token": token]), (r["ok"] as? Bool) == true {
-            print("guest-agent ready"); break
+            print("guest-agent ready"); ready = true; break
+        }
+    }
+    if !ready { fputs("guest-agent did not become ready\n", stderr); exit(1) }
+    // stdin ドライバ: exec は AVF の制約で up と同一プロセス内でしか行えないため、
+    // up の標準入力を制御面とする。1 行 = 1 コマンドとして vsock exec へ送り、
+    // 応答 JSON を 1 行で標準出力へ返す。特殊行: __ping__ / __down__。
+    // stdin が EOF になっても VM は dispatchMain で保持し続ける。
+    Thread.detachNewThread {
+        while let line = readLine() {
+            let cmdline = line.trimmingCharacters(in: .whitespaces)
+            if cmdline.isEmpty { continue }
+            if cmdline == "__down__" {
+                vm.stop { _ in exit(0) }
+                Thread.sleep(forTimeInterval: 3); exit(0)
+            }
+            let req: [String: Any] = cmdline == "__ping__"
+                ? ["type": "ping"]
+                : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
+            do {
+                let r = try vsockSend(vm, req)
+                let out = try JSONSerialization.data(withJSONObject: r)
+                FileHandle.standardOutput.write(out)
+                FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+            } catch {
+                fputs("exec error: \(error)\n", stderr)
+            }
         }
     }
     dispatchMain()

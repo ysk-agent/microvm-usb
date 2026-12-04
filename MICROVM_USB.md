@@ -218,6 +218,9 @@ if [ ! -f "$DIST/tenants/ws1/disk.img" ]; then
     echo "WARN: mkfs.f2fs not found; disk.img is unformatted (see §6.4)"
   fi
   head -c 32 /dev/urandom | base64 > "$DIST/tenants/ws1/agent.token"; chmod 600 "$DIST/tenants/ws1/agent.token"
+  # 初回ブートストラップ用に同じ token を共有側へ置く（/init が取り込み後に消す。§6.4）
+  mkdir -p "$DIST/tenants/ws1/share/.bootstrap"
+  cp "$DIST/tenants/ws1/agent.token" "$DIST/tenants/ws1/share/.bootstrap/agent.token"
 fi
 echo "Done: $DIST"
 ```
@@ -495,13 +498,37 @@ case "up":
     // 起動完了は ping で判定する（固定 sleep は使わない）
     let token = (try? String(contentsOf: tenantDir.appendingPathComponent("agent.token")))?
         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    for _ in 0..<60 {
+    var ready = false
+    for _ in 0..<120 {
         Thread.sleep(forTimeInterval: 1)
-        if let dev = vm.socketDevices.first as? VZVirtioSocketDevice {
-            _ = dev // 接続試行は vsockSend 側で行う。ここでは到達可能な時点まで待つだけとする
-        }
         if let r = try? vsockSend(vm, ["type": "hello", "token": token]), (r["ok"] as? Bool) == true {
-            print("guest-agent ready"); break
+            print("guest-agent ready"); ready = true; break
+        }
+    }
+    if !ready { fputs("guest-agent did not become ready\n", stderr); exit(1) }
+    // stdin ドライバ: exec は AVF の制約で up と同一プロセス内でしか行えないため、
+    // up の標準入力を制御面とする。1 行 = 1 コマンドとして vsock exec へ送り、
+    // 応答 JSON を 1 行で標準出力へ返す。特殊行: __ping__ / __down__。
+    // stdin が EOF になっても VM は dispatchMain で保持し続ける。
+    Thread.detachNewThread {
+        while let line = readLine() {
+            let cmdline = line.trimmingCharacters(in: .whitespaces)
+            if cmdline.isEmpty { continue }
+            if cmdline == "__down__" {
+                vm.stop { _ in exit(0) }
+                Thread.sleep(forTimeInterval: 3); exit(0)
+            }
+            let req: [String: Any] = cmdline == "__ping__"
+                ? ["type": "ping"]
+                : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
+            do {
+                let r = try vsockSend(vm, req)
+                let out = try JSONSerialization.data(withJSONObject: r)
+                FileHandle.standardOutput.write(out)
+                FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+            } catch {
+                fputs("exec error: \(error)\n", stderr)
+            }
         }
     }
     dispatchMain()
@@ -543,6 +570,14 @@ mkdir -p /persist/work /persist/tailscale
 
 # 共有は受け渡し専用（熱い作業領域は /persist/work を使う。§2 D2）
 mount -t virtiofs workspace /workspace
+
+# 初回ブートストラップ（§6.4 本文）: 永続側に token が無く、共有側 .bootstrap に
+# あれば取り込む。取り込み後に .bootstrap はゲスト側で消す（ホスト側の消し忘れに依存しない）
+if [ ! -f /persist/agent.token ] && [ -f /workspace/.bootstrap/agent.token ]; then
+  cp /workspace/.bootstrap/agent.token /persist/agent.token
+  chmod 600 /persist/agent.token
+  rm -rf /workspace/.bootstrap
+fi
 
 # 出口制御（§8.2 の nft ルールを適用）
 [ -f /persist/nft.rules ] && nft -f /persist/nft.rules || nft -f /etc/nft.conf

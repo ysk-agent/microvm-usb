@@ -13,6 +13,14 @@ mkdir -p /persist/work /persist/tailscale
 # 共有は受け渡し専用（熱い作業領域は /persist/work を使う。§2 D2）
 mount -t virtiofs workspace /workspace
 
+# 初回ブートストラップ（§6.4 本文）: 永続側に token が無く、共有側 .bootstrap に
+# あれば取り込む。取り込み後に .bootstrap はゲスト側で消す（ホスト側の消し忘れに依存しない）
+if [ ! -f /persist/agent.token ] && [ -f /workspace/.bootstrap/agent.token ]; then
+  cp /workspace/.bootstrap/agent.token /persist/agent.token
+  chmod 600 /persist/agent.token
+  rm -rf /workspace/.bootstrap
+fi
+
 # 出口制御（§8.2 の nft ルールを適用）
 [ -f /persist/nft.rules ] && nft -f /persist/nft.rules || nft -f /etc/nft.conf
 
