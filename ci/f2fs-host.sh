@@ -107,6 +107,9 @@ else
   fi
 fi
 if [ -n "$MOUNT_MODE" ]; then
+  # mkfs.f2fs ran under sudo, so the filesystem root is root-owned (755)
+  # and the runner user cannot write. Hand the mount root to the runner.
+  sudo chown "$(id -u):$(id -g)" "$MNT"
   PROC_LINE=$(grep " $MNT f2fs " /proc/mounts || true)
   log "- /proc/mounts: $PROC_LINE"
   record "3-loop-mount" "PASS" "mounted via $LOOP, mode: $MOUNT_MODE, took $(dt $START)"
@@ -146,8 +149,11 @@ for i in range(10000):
         f.write(data)
 print("small files written: 10000")
 PY
+SMALL_COUNT=$(find "$MNT/small" -type f 2>/dev/null | wc -l)
+log "- small files present after write phase: $SMALL_COUNT (expected 10000)"
 # 4b: one large file (384 MiB random)
 dd if=/dev/urandom of="$MNT/large.bin" bs=1M count=384 conv=fsync status=none
+ls -la "$MNT/large.bin" >>"$REPORT" 2>&1 || log "- WARNING: large.bin missing after dd"
 # 4c: compressible file with the F2FS compression flag set before writing
 mkdir -p "$MNT/comp"
 touch "$MNT/comp/data.txt"
@@ -183,8 +189,9 @@ sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null || true
 # manifest over small files + large file (taken before unmount)
 (cd "$MNT/small" && find . -type f -exec sha256sum {} + | sort -k2) > f2fs-report/manifest-small.txt
 sha256sum "$MNT/large.bin" | sed "s|$MNT/||" > f2fs-report/manifest-large.txt
-COMP_APPARENT=$(stat --printf='%s' "$MNT/comp/data.txt")
-COMP_ALLOC=$(( $(stat --printf='%b' "$MNT/comp/data.txt") * $(stat --printf='%B' "$MNT/comp/data.txt") ))
+S_OUT=$(stat --printf='%s %b %B' "$MNT/comp/data.txt" 2>/dev/null || echo "0 0 512")
+read -r COMP_APPARENT COMP_BLOCKS COMP_BSIZE <<< "$S_OUT"
+COMP_ALLOC=$(( COMP_BLOCKS * COMP_BSIZE ))
 log "- compressible file: apparent=$COMP_APPARENT bytes, allocated=$COMP_ALLOC bytes"
 sudo umount "$MNT"
 # remount with the same mode that worked before

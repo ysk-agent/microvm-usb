@@ -43,20 +43,31 @@ cp .build-guest/netboot/boot/vmlinuz-virt .build-guest/vmlinux
 file .build-guest/vmlinux | tee -a "$REPORT"
 tar -xzf .build-guest/minirootfs.tar.gz -C .build-guest/rootfs
 (cd .build-guest/nb-init && gzip -dc ../netboot/boot/initramfs-virt | cpio -idm --quiet) 2>/dev/null || true
+mkdir -p .build-guest/rootfs/lib/modules
 if [ -d .build-guest/nb-init/lib/modules ]; then
-  cp -a .build-guest/nb-init/lib/modules .build-guest/rootfs/lib/
+  cp -a .build-guest/nb-init/lib/modules/. .build-guest/rootfs/lib/modules/
   log "modules source: initramfs-virt"
-else
-  unsquashfs -d .build-guest/modloop .build-guest/netboot/boot/modloop-virt >/dev/null 2>&1 || true
-  if [ -d .build-guest/modloop/lib/modules ]; then
-    cp -a .build-guest/modloop/lib/modules .build-guest/rootfs/lib/; log "modules source: modloop-virt:/lib/modules"
-  elif [ -d .build-guest/modloop/modules ]; then
-    mkdir -p .build-guest/rootfs/lib/modules
-    cp -a .build-guest/modloop/modules/. .build-guest/rootfs/lib/modules/; log "modules source: modloop-virt:/modules"
-  fi
+fi
+# initramfs-virt carries only a subset; the full module set (including
+# f2fs.ko) lives in modloop-virt (run 47331256720: modprobe f2fs failed
+# with initramfs modules only). Merge modloop modules as well.
+unsquashfs -d .build-guest/modloop .build-guest/netboot/boot/modloop-virt >/dev/null 2>&1 || true
+find .build-guest/modloop -maxdepth 3 -type d 2>/dev/null | head -20 >>"$REPORT"
+if [ -d .build-guest/modloop/lib/modules ]; then
+  cp -a .build-guest/modloop/lib/modules/. .build-guest/rootfs/lib/modules/; log "modules merged: modloop-virt:/lib/modules"
+fi
+if [ -d .build-guest/modloop/modules ]; then
+  cp -a .build-guest/modloop/modules/. .build-guest/rootfs/lib/modules/; log "modules merged: modloop-virt:/modules"
 fi
 ls .build-guest/rootfs/lib/modules 2>/dev/null | tee -a "$REPORT" || log "WARNING: no modules copied"
-find .build-guest/rootfs/lib/modules -name 'f2fs*' 2>/dev/null | tee -a "$REPORT" || true
+F2FS_KO=$(find .build-guest/rootfs/lib/modules -name 'f2fs.ko*' 2>/dev/null | head -1)
+if [ -n "$F2FS_KO" ]; then
+  log "f2fs module in initrd: $F2FS_KO"
+else
+  log "ERROR: no f2fs.ko found in any module source (initramfs-virt, modloop-virt)"
+  log "| guest-f2fs-module | FAIL | f2fs.ko absent from Alpine module sources |"
+  echo "OVERALL: FAIL" > "$RESULT"; exit 1
+fi
 cp ci/guest-test-init .build-guest/rootfs/init
 chmod +x .build-guest/rootfs/init
 (cd .build-guest/rootfs && find . | cpio -o -H newc 2>/dev/null | gzip -9 > ../test-initrd.img)
