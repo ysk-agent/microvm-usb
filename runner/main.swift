@@ -67,7 +67,13 @@ func makeConfig() throws -> VZVirtualMachineConfiguration {
 func vsockSend(_ vm: VZVirtualMachine, _ obj: [String: Any]) throws -> [String: Any] {
     guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { throw NSError(domain: "runner", code: 1) }
     let sem = DispatchSemaphore(value: 0); var conn: VZVirtioSocketConnection?; var connErr: Error?
-    dev.connect(toPort: 5000) { c, e in conn = c; connErr = e; sem.signal() }
+    dev.connect(toPort: 5000) { result in
+        switch result {
+        case .success(let c): conn = c
+        case .failure(let e): connErr = e
+        }
+        sem.signal()
+    }
     sem.wait(); if let e = connErr { throw e }
     guard let c = conn else { throw NSError(domain: "runner", code: 2) }
     let data = try JSONSerialization.data(withJSONObject: obj)

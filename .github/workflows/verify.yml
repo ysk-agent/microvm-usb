@@ -88,7 +88,12 @@ jobs:
           fetch() {
             curl -fsSL "$1" -o "$2"
             if curl -fsSL "$1.sha256" -o "$2.sha256" 2>/dev/null; then
-              (cd "$(dirname "$2")" && sha256sum -c "$(basename "$2").sha256")
+              # the .sha256 file names the original file, not our local name:
+              # compare the hash values directly
+              expected=$(awk '{print $1}' "$2.sha256")
+              actual=$(sha256sum "$2" | awk '{print $1}')
+              echo "sha256 $2: expected $expected actual $actual"
+              test "$expected" = "$actual"
             else
               echo "no .sha256 published for $1"
             fi
