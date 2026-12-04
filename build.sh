@@ -32,17 +32,23 @@ cp "$BASE_DIR/runner/runner.sb" "$DIST/runner.sb"
 # 3. カーネルとモジュール: netboot tarball から取り出す（v1 の誤りを修正）
 fetch "$CDN/alpine-netboot-${ALPINE_VER}-${ARCH}.tar.gz" "$WORK/netboot.tar.gz"
 tar -xzf "$WORK/netboot.tar.gz" -C "$WORK"
-cp "$WORK/netboot-${ALPINE_VER}/vmlinuz-virt" "$DIST/vmlinux"
-# カーネル設定の事前検査: virtiofs / vsock が無ければこの先は無駄なので即停止する
-tar -xzOf "$WORK/netboot.tar.gz" "netboot-${ALPINE_VER}/config-virt" 2>/dev/null \
-  | grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=' || \
-  echo "WARN: config-virt not found in tarball; verify kernel config on the Mac build host"
+cp "$WORK/boot/vmlinuz-virt" "$DIST/vmlinux"
+# カーネル設定の事前検査: 実構造は boot/config-<kver>-virt
+# （tarball 内に netboot-<ver>/ フォルダは無い。Actions run 47318926937 で確認）
+grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=' "$WORK"/boot/config-*-virt || \
+  echo "WARN: kernel config not found in boot/config-*-virt"
 
-# 4. rootfs: minirootfs ＋ netboot initramfs 由来のモジュール ＋ Tailscale
+# 4. rootfs: minirootfs ＋ netboot 由来のモジュール ＋ Tailscale
 fetch "$CDN/alpine-minirootfs-${ALPINE_VER}-${ARCH}.tar.gz" "$WORK/minirootfs.tar.gz"
 tar -xzf "$WORK/minirootfs.tar.gz" -C "$WORK/rootfs"
-mkdir -p "$WORK/nb-init" && tar -xzf "$WORK/netboot-${ALPINE_VER}/initramfs-virt" -C "$WORK/nb-init" 2>/dev/null || true
+mkdir -p "$WORK/nb-init" && (cd "$WORK/nb-init" && gzip -dc "$WORK/boot/initramfs-virt" | cpio -idm --quiet) 2>/dev/null || true
 [ -d "$WORK/nb-init/lib/modules" ] && cp -a "$WORK/nb-init/lib/modules" "$WORK/rootfs/lib/"
+# モジュールが initramfs に無ければ modloop-virt (squashfs) から取る
+if [ ! -d "$WORK/rootfs/lib/modules" ] && command -v unsquashfs >/dev/null 2>&1; then
+  unsquashfs -d "$WORK/modloop" "$WORK/boot/modloop-virt" >/dev/null 2>&1 || true
+  if [ -d "$WORK/modloop/lib/modules" ]; then cp -a "$WORK/modloop/lib/modules" "$WORK/rootfs/lib/"; fi
+  if [ -d "$WORK/modloop/modules" ]; then mkdir -p "$WORK/rootfs/lib/modules"; cp -a "$WORK/modloop/modules/." "$WORK/rootfs/lib/modules/"; fi
+fi
 curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C "$WORK"
 cp "$WORK/tailscale_${TS_VER}_arm64/tailscale" "$WORK/tailscale_${TS_VER}_arm64/tailscaled" \
    "$WORK/rootfs/usr/local/bin/"

@@ -70,7 +70,7 @@ jobs:
       - name: Install assembly tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq cpio gzip f2fs-tools
+          sudo apt-get install -y -qq cpio gzip f2fs-tools squashfs-tools
 
       - name: Build guest-agent (linux/arm64)
         working-directory: guest-agent
@@ -107,24 +107,24 @@ jobs:
           mkdir -p .build/netboot-extract
           tar -xzf .build/netboot.tar.gz -C .build/netboot-extract
           find .build/netboot-extract -maxdepth 2 -type f | sort | tee kernel-files.txt
-          KDIR=$(find .build/netboot-extract -maxdepth 1 -type d -name 'netboot-*' | head -1)
-          echo "netboot dir: $KDIR"
-          cp "$KDIR/vmlinuz-virt" dist-vmlinux
+          # Real layout (verified in run 47318926937): no netboot-<ver>/ subdir;
+          # everything is under boot/ : vmlinuz-virt, config-<kver>-virt,
+          # initramfs-virt, modloop-virt
+          cp ".build/netboot-extract/boot/vmlinuz-virt" dist-vmlinux
           file dist-vmlinux
           {
             echo "## Kernel config findings"
-            echo "netboot dir: $KDIR"
             echo "### config candidates in tarball:"
             tar -tzf .build/netboot.tar.gz | grep -i config || echo "(none named *config* in tarball listing)"
             FOUND=""
-            for cand in "$KDIR"/config* ; do
+            for cand in .build/netboot-extract/boot/config-*-virt ; do
               [ -f "$cand" ] || continue
               echo "### $cand"
               grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=|CONFIG_VSOCK=|CONFIG_F2FS_FS=' "$cand" || echo "(keys not present in $cand)"
               FOUND=1
             done
             if [ -z "$FOUND" ]; then
-              echo "### config-virt not at tarball top level; trying extract-ikconfig from vmlinuz"
+              echo "### no boot/config-*-virt found; trying extract-ikconfig from vmlinuz"
               # extract-ikconfig equivalent: look for IKCFG_ST magic in the kernel image
               if python3 - <<'PY'
           import gzip, sys
@@ -154,12 +154,28 @@ jobs:
 
       - name: Assemble rootfs + initrd (build.sh steps 4-5)
         run: |
-          KDIR=$(find .build/netboot-extract -maxdepth 1 -type d -name 'netboot-*' | head -1)
           mkdir -p .build/rootfs .build/nb-init
           tar -xzf .build/minirootfs.tar.gz -C .build/rootfs
-          # modules from the netboot initramfs, matching the kernel version
-          tar -xzf "$KDIR/initramfs-virt" -C .build/nb-init 2>/dev/null || echo "initramfs-virt extraction failed (continuing)"
-          if [ -d .build/nb-init/lib/modules ]; then cp -a .build/nb-init/lib/modules .build/rootfs/lib/; fi
+          # modules matching the kernel version: try the netboot initramfs
+          # (gzip cpio, not a tar) first, then the modloop squashfs image
+          (cd .build/nb-init && gzip -dc ../../.build/netboot-extract/boot/initramfs-virt | cpio -idm --quiet) 2>/dev/null || echo "initramfs-virt cpio extraction failed (continuing)"
+          if [ -d .build/nb-init/lib/modules ]; then
+            cp -a .build/nb-init/lib/modules .build/rootfs/lib/
+            echo "modules taken from initramfs-virt"
+          else
+            echo "no modules in initramfs-virt; trying modloop-virt (squashfs)"
+            rm -rf .build/modloop-extract
+            unsquashfs -d .build/modloop-extract .build/netboot-extract/boot/modloop-virt >/dev/null 2>&1 || echo "unsquashfs failed (continuing)"
+            find .build/modloop-extract -maxdepth 3 2>/dev/null | head -20 || true
+            if [ -d .build/modloop-extract/lib/modules ]; then
+              cp -a .build/modloop-extract/lib/modules .build/rootfs/lib/
+              echo "modules taken from modloop-virt:/lib/modules"
+            elif [ -d .build/modloop-extract/modules ]; then
+              mkdir -p .build/rootfs/lib/modules
+              cp -a .build/modloop-extract/modules/. .build/rootfs/lib/modules/
+              echo "modules taken from modloop-virt:/modules"
+            fi
+          fi
           ls .build/rootfs/lib/modules 2>/dev/null || echo "no modules directory copied"
           # Tailscale static binaries
           curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C .build
