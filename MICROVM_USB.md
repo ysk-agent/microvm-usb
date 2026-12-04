@@ -172,12 +172,15 @@ grep -E 'CONFIG_VIRTIO_FS=|CONFIG_VIRTIO_VSOCKETS=' "$WORK"/boot/config-*-virt |
 fetch "$CDN/alpine-minirootfs-${ALPINE_VER}-${ARCH}.tar.gz" "$WORK/minirootfs.tar.gz"
 tar -xzf "$WORK/minirootfs.tar.gz" -C "$WORK/rootfs"
 mkdir -p "$WORK/nb-init" && (cd "$WORK/nb-init" && gzip -dc "$WORK/boot/initramfs-virt" | cpio -idm --quiet) 2>/dev/null || true
-[ -d "$WORK/nb-init/lib/modules" ] && cp -a "$WORK/nb-init/lib/modules" "$WORK/rootfs/lib/"
-# モジュールが initramfs に無ければ modloop-virt (squashfs) から取る
-if [ ! -d "$WORK/rootfs/lib/modules" ] && command -v unsquashfs >/dev/null 2>&1; then
+mkdir -p "$WORK/rootfs/lib/modules"
+[ -d "$WORK/nb-init/lib/modules" ] && cp -a "$WORK/nb-init/lib/modules/." "$WORK/rootfs/lib/modules/"
+# modloop-virt (squashfs) 側も必ずマージする。initramfs-virt は部分集合で、
+# f2fs.ko は modloop 側にしか無い（Actions F2FS 検証 2026-12-04 で確認）。
+# initramfs だけだとゲストで /persist (F2FS) がマウントできない。
+if command -v unsquashfs >/dev/null 2>&1; then
   unsquashfs -d "$WORK/modloop" "$WORK/boot/modloop-virt" >/dev/null 2>&1 || true
-  if [ -d "$WORK/modloop/lib/modules" ]; then cp -a "$WORK/modloop/lib/modules" "$WORK/rootfs/lib/"; fi
-  if [ -d "$WORK/modloop/modules" ]; then mkdir -p "$WORK/rootfs/lib/modules"; cp -a "$WORK/modloop/modules/." "$WORK/rootfs/lib/modules/"; fi
+  if [ -d "$WORK/modloop/lib/modules" ]; then cp -a "$WORK/modloop/lib/modules/." "$WORK/rootfs/lib/modules/"; fi
+  if [ -d "$WORK/modloop/modules" ]; then cp -a "$WORK/modloop/modules/." "$WORK/rootfs/lib/modules/"; fi
 fi
 curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C "$WORK"
 cp "$WORK/tailscale_${TS_VER}_arm64/tailscale" "$WORK/tailscale_${TS_VER}_arm64/tailscaled" \

@@ -159,24 +159,29 @@ jobs:
           # modules matching the kernel version: try the netboot initramfs
           # (gzip cpio, not a tar) first, then the modloop squashfs image
           (cd .build/nb-init && gzip -dc ../../.build/netboot-extract/boot/initramfs-virt | cpio -idm --quiet) 2>/dev/null || echo "initramfs-virt cpio extraction failed (continuing)"
+          mkdir -p .build/rootfs/lib/modules
           if [ -d .build/nb-init/lib/modules ]; then
-            cp -a .build/nb-init/lib/modules .build/rootfs/lib/
-            echo "modules taken from initramfs-virt"
-          else
-            echo "no modules in initramfs-virt; trying modloop-virt (squashfs)"
-            rm -rf .build/modloop-extract
-            unsquashfs -d .build/modloop-extract .build/netboot-extract/boot/modloop-virt >/dev/null 2>&1 || echo "unsquashfs failed (continuing)"
-            find .build/modloop-extract -maxdepth 3 2>/dev/null | head -20 || true
-            if [ -d .build/modloop-extract/lib/modules ]; then
-              cp -a .build/modloop-extract/lib/modules .build/rootfs/lib/
-              echo "modules taken from modloop-virt:/lib/modules"
-            elif [ -d .build/modloop-extract/modules ]; then
-              mkdir -p .build/rootfs/lib/modules
-              cp -a .build/modloop-extract/modules/. .build/rootfs/lib/modules/
-              echo "modules taken from modloop-virt:/modules"
-            fi
+            cp -a .build/nb-init/lib/modules/. .build/rootfs/lib/modules/
+            echo "modules merged from initramfs-virt"
+          fi
+          # Always merge modloop-virt too: initramfs-virt is a subset and
+          # f2fs.ko exists only in modloop (F2FS verification, 2026-12-04).
+          rm -rf .build/modloop-extract
+          unsquashfs -d .build/modloop-extract .build/netboot-extract/boot/modloop-virt >/dev/null 2>&1 || echo "unsquashfs failed (continuing)"
+          if [ -d .build/modloop-extract/lib/modules ]; then
+            cp -a .build/modloop-extract/lib/modules/. .build/rootfs/lib/modules/
+            echo "modules merged from modloop-virt:/lib/modules"
+          fi
+          if [ -d .build/modloop-extract/modules ]; then
+            cp -a .build/modloop-extract/modules/. .build/rootfs/lib/modules/
+            echo "modules merged from modloop-virt:/modules"
           fi
           ls .build/rootfs/lib/modules 2>/dev/null || echo "no modules directory copied"
+          # The production guest mounts /persist as F2FS, so f2fs.ko must
+          # be in the assembled initrd. Fail loudly if it is not.
+          F2FS_KO=$(find .build/rootfs/lib/modules -name 'f2fs.ko*' | head -1)
+          echo "f2fs module in rootfs: ${F2FS_KO:-MISSING}"
+          test -n "$F2FS_KO"
           # Tailscale static binaries
           curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C .build
           cp ".build/tailscale_${TS_VER}_arm64/tailscale" ".build/tailscale_${TS_VER}_arm64/tailscaled" .build/rootfs/usr/local/bin/
