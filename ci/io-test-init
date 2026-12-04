@@ -1,0 +1,88 @@
+#!/bin/sh
+# IO-structure test init (CI only, M2): runs a fixed small-file workload on
+# two mounts -- /persist (F2FS on /dev/vda, spec mount options) and
+# /work-ext4 (ext4 on /dev/vdb) -- and prints block-layer statistics deltas
+# (/sys/block/<dev>/stat) around each phase so the host can compute the
+# effective IO size per filesystem. Afterwards it starts guest-agent so the
+# host can verify the vsock control protocol (hello/ping/exec) over
+# vhost-vsock, then powers off.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /persist /work-ext4
+
+echo "IO_TEST_BOOT kernel=$(uname -r)"
+depmod -a 2>/dev/null
+for m in virtio_pci virtio_blk f2fs ext4 vsock vmw_vsock_virtio_transport; do
+  modprobe $m 2>/dev/null
+done
+i=0; while [ ! -b /dev/vda ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+i=0; while [ ! -b /dev/vdb ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+ls -la /dev/vda /dev/vdb
+
+mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/vda /persist \
+  && echo "MOUNT_OK f2fs /persist" || echo "MOUNT_FAIL f2fs /persist"
+mount -t ext4 /dev/vdb /work-ext4 \
+  && echo "MOUNT_OK ext4 /work-ext4" || echo "MOUNT_FAIL ext4 /work-ext4"
+grep -E 'f2fs|ext4' /proc/mounts
+
+# A fixed 4KiB payload copied to every file (content pattern is constant;
+# the comparison is structural -- request counts and sizes at the block
+# layer for identical logical work on both filesystems).
+dd if=/dev/urandom of=/tmp/payload.bin bs=4096 count=1 2>/dev/null
+
+stat_of() { cat /sys/block/$1/stat; }
+
+workload() { # workload <mount> <dev> <label>
+  MP=$1; DEV=$2; LABEL=$3
+  echo "PHASE_BEGIN $LABEL create"
+  echo "STAT_BEFORE_CREATE $LABEL $(stat_of $DEV)"
+  for d in $(seq 1 40); do
+    mkdir -p "$MP/tree/d$d"
+    for f in $(seq 1 30); do
+      cp /tmp/payload.bin "$MP/tree/d$d/f$f.bin"
+    done
+  done
+  sync
+  echo "STAT_AFTER_CREATE $LABEL $(stat_of $DEV)"
+  echo "PHASE_BEGIN $LABEL scan"
+  tar -cf /dev/null -C "$MP" tree
+  echo "STAT_AFTER_SCAN $LABEL $(stat_of $DEV)"
+  echo "PHASE_BEGIN $LABEL churn"
+  for d in $(seq 1 20); do rm -rf "$MP/tree/d$d"; done
+  for d in $(seq 41 60); do
+    mkdir -p "$MP/tree/d$d"
+    for f in $(seq 1 30); do
+      cp /tmp/payload.bin "$MP/tree/d$d/f$f.bin"
+    done
+  done
+  sync
+  echo "STAT_AFTER_CHURN $LABEL $(stat_of $DEV)"
+  echo "PHASE_DONE $LABEL"
+}
+
+workload /persist vda F2FS
+workload /work-ext4 vdb EXT4
+
+# F2FS compression statistics, if the sysfs entries exist in this kernel.
+for kv in /sys/fs/f2fs/vda/compr_written_block /sys/fs/f2fs/vda/compr_saved_block; do
+  [ -f "$kv" ] && echo "F2FS_STAT $(basename $kv)=$(cat $kv)"
+done
+
+# vsock control-plane check: guest-agent with the token pre-seeded into the
+# F2FS image by the host script (sload.f2fs).
+if [ -f /persist/agent.token ]; then
+  AGENT_TOKEN_FILE=/persist/agent.token /usr/local/bin/guest-agent &
+  echo "AGENT_STARTED"
+else
+  echo "AGENT_TOKEN_MISSING"
+fi
+
+echo "IO_TEST_WORKLOAD_DONE"
+# Give the host vsock client time to connect (it may also power us off
+# earlier via exec). Fallback self-poweroff so QEMU never hangs forever.
+sleep 240
+echo "IO_TEST_TIMEOUT_POWEROFF"
+sync; poweroff -f
+while true; do sleep 60; done

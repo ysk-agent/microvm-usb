@@ -338,3 +338,45 @@ jobs:
             exit 1
           fi
           echo "F2FS verification: no performed check failed"
+
+  io-structure-verify:
+    name: io-structure-verify (M2: effective IO size F2FS vs ext4 + QEMU vsock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: IO structure checks (QEMU guest, F2FS vs ext4, vsock protocol)
+        id: io
+        continue-on-error: true
+        run: bash ci/io-structure.sh
+
+      - name: Upload IO report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: io-report
+          path: io-report/**
+
+      - name: Summary + gate
+        if: always()
+        run: |
+          {
+            echo "# IO structure verification (M2)"
+            echo ""
+            echo "All checks ran on image files on the runner's storage."
+            echo "**Writes to the real USB device: zero.**"
+            echo "QEMU/TCG numbers are structural observations only, NOT USB speeds."
+            echo ""
+            cat io-report/io-report.md 2>/dev/null || echo "(no io report)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "io outcome: ${{ steps.io.outcome }}"
+          if grep -hq "OVERALL: FAIL" io-report/io-result.txt 2>/dev/null; then
+            echo "IO structure verification: at least one performed check FAILED"
+            exit 1
+          fi
+          echo "IO structure verification: no performed check failed"
