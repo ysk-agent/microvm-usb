@@ -531,6 +531,7 @@ func makeConfig() throws -> VZVirtualMachineConfiguration {
 // 「メインキューで connect → グローバルキューで読み取り → メインキューで完了通知」
 // の非同期形にし、up は起動直後に dispatchMain へ入る。
 func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
+                    timeout: TimeInterval = 10,
                     completion: @escaping ([String: Any]?) -> Void) {
     guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { completion(nil); return }
     dev.connect(toPort: 5000) { result in
@@ -538,15 +539,27 @@ func vsockSendAsync(_ vm: VZVirtualMachine, _ obj: [String: Any],
         case .failure:
             completion(nil)
         case .success(let c):
-            let fh = FileHandle(fileDescriptor: c.fileDescriptor, closeOnDealloc: false)
-            if let data = try? JSONSerialization.data(withJSONObject: obj) { fh.write(data) }
+            // 読み取りは POSIX read/poll で行う。FileHandle.availableData は、
+            // 接続オブジェクトの解放に伴い fd が無効化されると NSException を
+            // 投げてプロセスごと落ちる（2026-12-04 実機で確認）。接続自体も
+            // 読み取り完了までクロージャで保持する。
+            let fd = c.fileDescriptor
+            if let data = try? JSONSerialization.data(withJSONObject: obj) {
+                _ = data.withUnsafeBytes { write(fd, $0.baseAddress, data.count) }
+            }
             DispatchQueue.global().async {
+                _ = c // retain the connection until the read finishes
                 var resp = Data()
-                while true {
-                    let chunk = fh.availableData
-                    if chunk.isEmpty { break }
-                    resp.append(chunk)
-                    if (try? JSONSerialization.jsonObject(with: resp)) != nil { break }
+                var buf = [UInt8](repeating: 0, count: 65536)
+                let deadline = Date().addingTimeInterval(timeout)
+                while Date() < deadline {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    if poll(&pfd, 1, 200) > 0 {
+                        let n = read(fd, &buf, buf.count)
+                        if n <= 0 { break }
+                        resp.append(contentsOf: buf[0..<n])
+                        if (try? JSONSerialization.jsonObject(with: resp)) != nil { break }
+                    }
                 }
                 let parsed = (try? JSONSerialization.jsonObject(with: resp)) as? [String: Any]
                 DispatchQueue.main.async { completion(parsed) }
@@ -571,7 +584,7 @@ func startStdinDriver(_ vm: VZVirtualMachine) {
                 let req: [String: Any] = cmdline == "__ping__"
                     ? ["type": "ping"]
                     : ["type": "exec", "cmd": cmdline, "timeout_sec": 300]
-                vsockSendAsync(vm, req) { r in
+                vsockSendAsync(vm, req, timeout: 330) { r in
                     if let r = r, let out = try? JSONSerialization.data(withJSONObject: r) {
                         FileHandle.standardOutput.write(out)
                         FileHandle.standardOutput.write("\n".data(using: .utf8)!)
@@ -599,7 +612,7 @@ case "up":
         // ポーリングはメインキュー上の asyncAfter で回す。
         func attempt(_ n: Int) {
             if n >= 120 { fputs("guest-agent did not become ready\n", stderr); exit(1) }
-            vsockSendAsync(vm, ["type": "hello", "token": token]) { resp in
+            vsockSendAsync(vm, ["type": "hello", "token": token], timeout: 3) { resp in
                 if (resp?["ok"] as? Bool) == true {
                     print("guest-agent ready")
                     startStdinDriver(vm)
