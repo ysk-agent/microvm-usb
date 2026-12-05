@@ -9,9 +9,12 @@ ip link set lo up
 # =m のため、init が明示的に load しないと /dev/vda 自体が現れない
 # （2026-12-04 Mac 実機の初回起動で確認。load 前は mount /dev/vda が
 # "No such file or directory" で失敗した）
+# fuse / squashfs は AppImage の FUSE マウント用（2026-12-05 追加）。
+# fuse.ko / squashfs.ko は modloop 由来で initrd に同梱済みであることを
+# Mac 配置済み initrd の実物で確認した
 for m in virtio virtio_ring virtio_mmio virtio_pci virtio_blk virtio_net \
          virtio_console virtiofs f2fs vsock vmw_vsock_virtio_transport \
-         nf_tables nft_ct nft_nat; do
+         nf_tables nft_ct nft_nat fuse squashfs; do
   modprobe $m 2>/dev/null
 done
 # block デバイスの出現待ち（固定 sleep ではなく存在確認で待つ）
@@ -43,7 +46,7 @@ fi
 # 診断出力: modprobe の失敗はここでは握り潰しているため、状態はコンソールで
 # 目視できるようにしておく（切り分けは lsmod / dmesg / mounts を先に見る）
 echo "=== microvm init diagnostics ==="
-lsmod | grep -E 'virtio|f2fs|vsock|nf_tables' || lsmod
+lsmod | grep -E 'virtio|f2fs|vsock|nf_tables|fuse|squashfs' || lsmod
 dmesg | grep -i -E 'vsock|virtio|f2fs' | tail -15
 cat /proc/mounts | grep -E 'f2fs|virtiofs'
 ip addr show eth0 2>/dev/null | grep -E 'inet |mtu'

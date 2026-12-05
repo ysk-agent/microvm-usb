@@ -207,6 +207,15 @@ jobs:
           F2FS_KO=$(find .build/rootfs/lib/modules -name 'f2fs.ko*' | head -1)
           echo "f2fs module in rootfs: ${F2FS_KO:-MISSING}"
           test -n "$F2FS_KO"
+          # AppImage support: /init modprobes fuse + squashfs at boot, so
+          # both modules must be in the assembled initrd too (they exist
+          # only in modloop-virt, like f2fs.ko). Fail loudly if missing.
+          FUSE_KO=$(find .build/rootfs/lib/modules -name 'fuse.ko*' | head -1)
+          echo "fuse module in rootfs: ${FUSE_KO:-MISSING}"
+          test -n "$FUSE_KO"
+          SQUASHFS_KO=$(find .build/rootfs/lib/modules -name 'squashfs.ko*' | head -1)
+          echo "squashfs module in rootfs: ${SQUASHFS_KO:-MISSING}"
+          test -n "$SQUASHFS_KO"
           # Tailscale static binaries
           curl -fsSL "https://pkgs.tailscale.com/stable/tailscale_${TS_VER}_arm64.tgz" | tar -xz -C .build
           cp ".build/tailscale_${TS_VER}_arm64/tailscale" ".build/tailscale_${TS_VER}_arm64/tailscaled" .build/rootfs/usr/local/bin/

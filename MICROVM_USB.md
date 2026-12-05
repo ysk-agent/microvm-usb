@@ -681,9 +681,12 @@ ip link set lo up
 # =m のため、init が明示的に load しないと /dev/vda 自体が現れない
 # （2026-12-04 Mac 実機の初回起動で確認。load 前は mount /dev/vda が
 # "No such file or directory" で失敗した）
+# fuse / squashfs は AppImage の FUSE マウント用（2026-12-05 追加）。
+# fuse.ko / squashfs.ko は modloop 由来で initrd に同梱済みであることを
+# Mac 配置済み initrd の実物で確認した
 for m in virtio virtio_ring virtio_mmio virtio_pci virtio_blk virtio_net \
          virtio_console virtiofs f2fs vsock vmw_vsock_virtio_transport \
-         nf_tables nft_ct nft_nat; do
+         nf_tables nft_ct nft_nat fuse squashfs; do
   modprobe $m 2>/dev/null
 done
 # block デバイスの出現待ち（固定 sleep ではなく存在確認で待つ）
@@ -715,7 +718,7 @@ fi
 # 診断出力: modprobe の失敗はここでは握り潰しているため、状態はコンソールで
 # 目視できるようにしておく（切り分けは lsmod / dmesg / mounts を先に見る）
 echo "=== microvm init diagnostics ==="
-lsmod | grep -E 'virtio|f2fs|vsock|nf_tables' || lsmod
+lsmod | grep -E 'virtio|f2fs|vsock|nf_tables|fuse|squashfs' || lsmod
 dmesg | grep -i -E 'vsock|virtio|f2fs' | tail -15
 cat /proc/mounts | grep -E 'f2fs|virtiofs'
 ip addr show eth0 2>/dev/null | grep -E 'inet |mtu'
@@ -929,6 +932,14 @@ mount -t f2fs -o compress_algorithm=zstd:3,compress_chksum,atgc,gc_merge /dev/sd
 ---
 
 ## 検証記録
+
+- 2026-12-05: **ゲストで FUSE を使えるようにした（Yosuke の指示）。** カーネル設定では `CONFIG_FUSE_FS=m` / `CONFIG_SQUASHFS=m` が確認済みだったが、モジュールの initrd 同梱と `/init` での load は未確認だったため、実物で切り分けた。
+  - **同梱は済んでいた:** Mac に配置済みの `dist/initrd.img`（dist-usb からも symlink で共用）を展開して確認したところ、`lib/modules/6.12.81-0-virt/kernel/fs/fuse/fuse.ko` と `.../kernel/fs/squashfs/squashfs.ko`（他に cuse.ko、virtiofs.ko）が入っていた（.ko は計 903 個）。modloop-virt の全モジュールツリーをマージする現行の組み立て方式のため、f2fs.ko と同じ経路で両方とも同梱されていた。
+  - **不足は `/init` の modprobe リストだった:** fuse / squashfs が載っておらず、起動時の load が保証されていなかった（fuse.ko 自体は virtiofs の依存としても入るが、明示 load に統一する）。`guest/init`（と本書の埋め込み写し）のリストへ `fuse squashfs` を追加し、診断の lsmod grep にも加えた。あわせて CI の guest-build に、f2fs.ko の既存アサーションと同形式で fuse.ko / squashfs.ko の存在アサーションを追加した（同梱が将来崩れたら CI で落ちる）。
+  - **Mac への再配置:** `dist/initrd.img` は `/init` のみを新版へ差し替えて組み直した（build.sh 手順 5 と同じ cpio newc + gzip -9。他の内容は配置済みの実物をそのまま使用）。組み直し後に、新 `/init` が repo の `guest/init` とバイト一致することと、fuse.ko / squashfs.ko / f2fs.ko の同梱を再確認した。旧 initrd は `dist/initrd.img.bak-prefuse` として残してある。
+  - **実機確認（内蔵 dist）:** 新 initrd で起動し、ゲスト内で `lsmod` に fuse と squashfs が（手動 modprobe なしで）載っていること、`/dev/fuse`（10, 229）が存在すること、`/proc/filesystems` に fuse / fuseblk / fusectl / squashfs が並ぶこと、コンソール診断に `fuse: init (API version 7.41)` が出ることを確認した。
+  - **FUSE 経路の実証（ゲスト内）:** 最小の FUSE サーバを自作し（Go 標準ライブラリのみ、FUSE プロトコルを直接処理、arm64 静的バイナリ、SHA-256 `773a4152…`）、share 経由でゲストへ渡して `/tmp/fusetest` へマウントした。`/proc/mounts` に fuse マウントが載り、マウント越しの `ls` / `stat` / `cat` でサーバ側が提供するファイル（`hello.txt`、14 バイト、`fuse-probe-ok`）が読めた。つまり mount syscall から INIT ハンドシェイク、LOOKUP / GETATTR / OPEN / READ / READDIR の応答まで、/dev/fuse 経由の経路が本番カーネル＋initrd で通っている。アンマウントも正常に行い、最後は `vm down` で停止した。
+  - **未完（ブロッカー）:** 本セッション中、**USB が Mac に接続されていなかった**（`vm status` が「USB: 未接続」、`/Volumes` に `public` なし）ため、USB 側の最終形（`vm up usb`）での確認、Debian chroot 側の作業（libfuse2 / fuse パッケージの導入、chroot の /dev bind 経由での `/dev/fuse` の見え方）、実物の AppImage の FUSE 起動は実施できていない。今回実証したのはゲストのカーネル側経路までであり、残りは USB 再接続後に Debian ユーザー空間側のパッケージ導入と AppImage 実物で確認する。**この段の実USBへの書き込みはゼロ**（未接続のため）。
 
 - 2026-12-05 未明: **M2（IO 構造の検証、Actions / QEMU）を実施し、§9.3 の中間目標は M0〜M5 の全てに到達した。** CI に並列ジョブ `io-structure-verify` を追加した（`ci/io-structure.sh`、`ci/io-test-init`、`ci/vsock-client.py`。run `47368754106`、commit `09d23aa` 以降。初回 run `47366079637` はワークフローの YAML 記法ミスで無実行、2 回目 run は QEMU が `/dev/vhost-vsock` を開けず（runner の権限）ゲストごと落ちたため、sudo 起動＋vsock なし再起動のフォールバックを入れて 3 回目で完走した）。実USB書き込みはゼロ。
   - **A. 実効 IO サイズ（主眼）:** QEMU ゲストで同一の論理ワークロード（4 KiB ファイル 1,200 件の作成＋走査＋半数削除と再作成）を F2FS（仕様マウントオプション）と ext4 の両方で回し、`/sys/block/<dev>/stat` の差分から求めた。作成フェーズでは、F2FS が書き込み **27 リクエスト・実効サイズ 364.0 KiB**、ext4 が **36 リクエスト・170.7 KiB** で、**F2FS は同じ仕事を 2.13 倍大きいリクエストに集約した**。churn フェーズでも F2FS 350.9 KiB 対 ext4 191.3 KiB と同傾向だった。媒体へ出る IO がランダム 4K のまま支配的になることはなく、§9.3 M2 のゲート条件 1 はこの実効サイズの証拠で満たす（厳密な LBA 連続率は未測定で、実効リクエストサイズをその代理指標とした）。正直な留保として、F2FS の総書き込みバイト数は 9,828 KiB 対 ext4 の 6,144 KiB と多く、ログ構造のチェックポイント等のオーバーヘッドが乗る。「リクエストは大きく、総量は増える」が正確な構造である。
